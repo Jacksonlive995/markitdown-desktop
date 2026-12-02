@@ -1,32 +1,43 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
+import logging
 import mimetypes
-import os
 import queue
 import re
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
-from urllib.parse import unquote, urlparse
+from tempfile import TemporaryDirectory
+from typing import Annotated, NoReturn
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
+from app.auth import CurrentUser, StreamUser, bootstrap_admin, current_user, get_settings
+from app.auth import router as auth_router
+from app.config import Settings
 from app.converter import ConversionOptions, EngineChoice, OcrModeChoice, check_engines
+from app.db import LOCAL_USER_ID, Database
+from app.security import (
+    MAX_REDIRECTS, REDIRECT_STATUSES, SECURITY_HEADERS, SecurityHeadersMiddleware,
+    SlidingWindowLimiter, client_ip, credential_query_filter, target_request, validate_target,
+)
 from app.source_preview import build_source_preview
-from app.tasks import TaskManager
-from app.vlm import VlmConfig, describe_image, test_vlm_connection
+from app.tasks import TaskManager, TaskQuotaError
+from app.vlm import VlmConfig, describe_image, test_vlm_connection, validate_vlm_target
 
-APP_VERSION = "3.0.0"
-DATA_DIR = Path(os.getenv("DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
-MAX_WORKERS = int(os.getenv("MAX_WORKERS", "2"))
-MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "200"))
-CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()]
+APP_VERSION = "4.0.0"
+router = APIRouter()
 
 ALLOWED_EXTENSIONS = {
     ".pdf",
@@ -71,19 +82,6 @@ CONTENT_TYPE_EXT_MAP = {
     "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
 }
 
-app = FastAPI(title="MarkItDown Multi-Platform Converter API", version=APP_VERSION)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=CORS_ORIGINS or ["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-task_manager = TaskManager(data_dir=DATA_DIR, max_workers=MAX_WORKERS)
-
-
 class VlmPayload(BaseModel):
     enabled: bool = False
     base_url: str = ""
@@ -119,6 +117,34 @@ class ConvertTextPayload(BaseModel):
     frontmatter: bool = False
 
 
+class UploadOptions(BaseModel):
+    engine: EngineChoice = "auto"
+    page_range: str = ""
+    ocr_mode: OcrModeChoice = "auto"
+    extract_images: str = "true"
+    use_vlm: str = "false"
+    frontmatter: str = "false"
+    vlm_config: str | None = None
+
+
+class UploadTooLarge(MultiPartException):
+    pass
+
+
+class LimitedMultipartParser(MultiPartParser):
+    def __init__(self, request: Request, max_size: int) -> None:
+        super().__init__(request.headers, request.stream(), max_files=1, max_fields=16)
+        self.max_size = max_size
+        self.file_size = 0
+
+    def on_part_data(self, data: bytes, start: int, end: int) -> None:
+        if self._current_part.file is not None:
+            self.file_size += end - start
+            if self.file_size > self.max_size:
+                raise UploadTooLarge("File exceeds upload limit")
+        super().on_part_data(data, start, end)
+
+
 class ConvertUrlPayload(BaseModel):
     url: str = Field(min_length=4, max_length=2048)
     engine: EngineChoice = "auto"
@@ -146,39 +172,33 @@ class ExportVaultPayload(BaseModel):
     markdown: str | None = None
 
 
-def _check_token_value(provided: str | None) -> None:
-    expected = os.getenv("API_TOKEN", "").strip()
-    if not expected:
-        return
-    if not provided:
-        raise HTTPException(status_code=401, detail="Missing Bearer token")
-    if not hmac.compare_digest(provided.strip().encode("utf-8"), expected.encode("utf-8")):
-        raise HTTPException(status_code=403, detail="Invalid API token")
+def get_task_manager(request: Request) -> TaskManager:
+    return request.app.state.get_runtime(get_settings(request))
 
 
-def verify_token(authorization: str | None = Header(default=None)) -> None:
-    expected = os.getenv("API_TOKEN", "").strip()
-    if not expected:
-        return
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing Bearer token")
-    _check_token_value(authorization.removeprefix("Bearer "))
+Tasks = Annotated[TaskManager, Depends(get_task_manager)]
 
 
-def verify_token_or_query(
-    authorization: str | None = Header(default=None),
-    token: str | None = Query(default=None),
-) -> None:
-    expected = os.getenv("API_TOKEN", "").strip()
-    if not expected:
-        return
-    if authorization and authorization.startswith("Bearer "):
-        _check_token_value(authorization.removeprefix("Bearer "))
-        return
-    if token:
-        _check_token_value(token)
-        return
-    raise HTTPException(status_code=401, detail="Missing Bearer token")
+def conversion_user(request: Request, user: CurrentUser):
+    settings = get_settings(request)
+    if settings.rate_limit_enabled:
+        subject = user["id"] if settings.enterprise else (client_ip(request) or "unknown")
+        request.app.state.limiter.check("convert", subject, settings.rate_limit_convert_per_min)
+    return user
+
+
+ConversionUser = Annotated[dict, Depends(conversion_user)]
+
+
+def _create_task(manager: TaskManager, request: Request, owner_id: str, **kwargs) -> dict:
+    return manager.create_task(owner_id=owner_id, enforce_quotas=get_settings(request).enterprise,
+                               ip=client_ip(request), **kwargs)
+
+
+def _missing_task(manager: TaskManager, task_id: str, owner_id: str, own_detail: str = "Task not found") -> NoReturn:
+    if own_detail != "Task not found" and manager.get_task(task_id, include_markdown=False, owner_id=owner_id):
+        raise HTTPException(404, detail=own_detail)
+    raise HTTPException(404, detail="Task not found")
 
 
 def _parse_bool_form(val: str | bool | None, default: bool) -> bool:
@@ -189,87 +209,115 @@ def _parse_bool_form(val: str | bool | None, default: bool) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _parse_vlm_json(raw: str | None) -> VlmConfig:
+def _parse_vlm_json(raw: str | None, settings: Settings) -> VlmConfig:
     if not raw or not raw.strip():
-        return VlmConfig.from_dict_or_env()
+        return VlmConfig.from_dict_or_env(settings=settings)
     try:
         parsed = json.loads(raw)
         if isinstance(parsed, dict):
-            return VlmConfig.from_dict_or_env(parsed)
+            return VlmConfig.from_dict_or_env(parsed, settings=settings)
     except ValueError:
         pass
-    return VlmConfig.from_dict_or_env()
+    return VlmConfig.from_dict_or_env(settings=settings)
 
 
-@app.get("/api/health")
-def health() -> dict:
-    env_vlm = VlmConfig.from_dict_or_env()
+@router.get("/api/health")
+def health(request: Request, manager: Tasks) -> dict:
+    settings = get_settings(request)
+    env_vlm = VlmConfig.from_dict_or_env(settings=settings)
+    local_token = bool(settings.api_token.get_secret_value().strip())
+    features = ["assets", "vlm", "url", "sse", "office_preview", "cancel", "auth", "multi_tenant", "rate_limit", "ssrf_guard"]
+    bootstrap_needed = False
+    if settings.enterprise:
+        with manager.db.connect() as conn:
+            bootstrap_needed = conn.execute(
+                "SELECT 1 FROM users WHERE is_active = 1 AND id != ? LIMIT 1", (LOCAL_USER_ID,)
+            ).fetchone() is None
+    else:
+        features.append("vault_export")
     return {
         "status": "ok",
         "version": APP_VERSION,
+        "deployment_mode": settings.deployment_mode,
+        "auth_mode": "jwt" if settings.enterprise else ("token" if local_token else "none"),
+        "auth_required": settings.enterprise or local_token,
+        "allow_registration": settings.allow_registration,
+        "bootstrap_admin_needed": bootstrap_needed,
         "engines": check_engines(),
-        "auth_required": bool(os.getenv("API_TOKEN", "").strip()),
-        "max_upload_mb": MAX_UPLOAD_MB,
+        "max_upload_mb": settings.max_upload_mb,
         "allowed_extensions": sorted(ALLOWED_EXTENSIONS),
         "vlm_configured": env_vlm.is_ready(),
-        "features": ["assets", "vlm", "url", "sse", "office_preview", "vault_export", "cancel"],
+        "features": features,
     }
 
 
-@app.post("/api/vlm/test", dependencies=[Depends(verify_token)])
-def test_vlm_endpoint(payload: VlmPayload) -> dict:
-    cfg = VlmConfig.from_dict_or_env(payload.model_dump())
+@router.post("/api/vlm/test", dependencies=[Depends(current_user)])
+def test_vlm_endpoint(payload: VlmPayload, request: Request) -> dict:
+    cfg = VlmConfig.from_dict_or_env(payload.model_dump(), settings=get_settings(request))
     try:
         return test_vlm_connection(cfg)
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=400, detail="VLM 连接测试失败：无法连接到模型服务") from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"VLM 连接测试失败: {exc}") from exc
 
 
-@app.post("/api/convert", status_code=202, dependencies=[Depends(verify_token)])
-async def create_conversion(
-    file: UploadFile = File(...),
-    engine: EngineChoice = Form("auto"),
-    page_range: str = Form(""),
-    ocr_mode: OcrModeChoice = Form("auto"),
-    extract_images: str = Form("true"),
-    use_vlm: str = Form("false"),
-    frontmatter: str = Form("false"),
-    vlm_config: str | None = Form(None),
-) -> dict:
-    filename = Path(file.filename or "document.bin").name
-    suffix = Path(filename).suffix.lower()
-    if suffix not in ALLOWED_EXTENSIONS:
-        raise HTTPException(status_code=415, detail=f"Unsupported file type: {suffix or 'unknown'}")
+@router.post(
+    "/api/convert", status_code=202,
+    openapi_extra={"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
+        **UploadOptions.model_json_schema(),
+        "properties": {**UploadOptions.model_json_schema()["properties"], "file": {"type": "string", "format": "binary"}},
+        "required": ["file"],
+    }}}}},
+)
+async def create_conversion(request: Request, user: ConversionUser, manager: Tasks) -> dict:
+    settings = get_settings(request)
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "multipart/form-data":
+        raise RequestValidationError([{"type": "missing", "loc": ("body", "file"), "msg": "Field required"}])
+    try:
+        form = await LimitedMultipartParser(request, settings.max_upload_mb * 1024**2).parse()
+    except UploadTooLarge as exc:
+        raise HTTPException(413, detail=f"File exceeds {settings.max_upload_mb} MB limit") from exc
+    except MultiPartException as exc:
+        raise HTTPException(400, detail=exc.message) from exc
+    try:
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            raise RequestValidationError([{"type": "missing", "loc": ("body", "file"), "msg": "Field required"}])
+        try:
+            fields = UploadOptions.model_validate(form)
+        except ValidationError as exc:
+            raise RequestValidationError([dict(error, loc=("body", *error["loc"])) for error in exc.errors()]) from exc
+        filename = Path(file.filename or "document.bin").name
+        suffix = Path(filename).suffix.lower()
+        if suffix not in ALLOWED_EXTENSIONS:
+            raise HTTPException(415, detail=f"Unsupported file type: {suffix or 'unknown'}")
+        if not file.size:
+            raise HTTPException(400, detail="Uploaded file is empty")
 
-    limit = MAX_UPLOAD_MB * 1024 * 1024
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        chunk = await file.read(1024 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > limit:
-            raise HTTPException(status_code=413, detail=f"File exceeds {MAX_UPLOAD_MB} MB limit")
-        chunks.append(chunk)
-    content = b"".join(chunks)
-    if not content:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
-
-    vlm_cfg = _parse_vlm_json(vlm_config)
-    opts = ConversionOptions(
-        page_range=page_range.strip(),
-        ocr_mode=ocr_mode,
-        extract_images=_parse_bool_form(extract_images, True),
-        use_vlm=_parse_bool_form(use_vlm, False),
-        frontmatter=_parse_bool_form(frontmatter, False),
-        vlm=vlm_cfg,
-    )
-    return task_manager.create_task(filename=filename, content=content, engine=engine, options=opts)
+        opts = ConversionOptions(
+            page_range=fields.page_range.strip(), ocr_mode=fields.ocr_mode,
+            extract_images=_parse_bool_form(fields.extract_images, True),
+            use_vlm=_parse_bool_form(fields.use_vlm, False), frontmatter=_parse_bool_form(fields.frontmatter, False),
+            vlm=_parse_vlm_json(fields.vlm_config, settings),
+        )
+        if opts.use_vlm:
+            await run_in_threadpool(validate_vlm_target, opts.vlm)
+        with TemporaryDirectory(dir=manager.data_dir, prefix=".upload-") as temp_dir:
+            staged = Path(temp_dir) / "source"
+            with staged.open("wb") as destination:
+                while chunk := await file.read(1024 * 1024):
+                    await run_in_threadpool(destination.write, chunk)
+            return await run_in_threadpool(_create_task, manager, request, user["id"], filename=filename,
+                                           content=staged, engine=fields.engine, options=opts)
+    finally:
+        await form.close()
 
 
-@app.post("/api/convert-text", status_code=202, dependencies=[Depends(verify_token)])
-def create_text_conversion(payload: ConvertTextPayload) -> dict:
+@router.post("/api/convert-text", status_code=202)
+def create_text_conversion(payload: ConvertTextPayload, request: Request, user: ConversionUser, manager: Tasks) -> dict:
     raw = payload.content.strip()
     if not raw:
         raise HTTPException(status_code=400, detail="Content is empty")
@@ -284,7 +332,7 @@ def create_text_conversion(payload: ConvertTextPayload) -> dict:
     else:
         content_bytes = raw.encode("utf-8")
     opts = ConversionOptions(extract_images=False, frontmatter=payload.frontmatter)
-    return task_manager.create_task(
+    return _create_task(manager, request, user["id"],
         filename=f"{safe_stem}{ext}",
         content=content_bytes,
         engine=payload.engine,
@@ -327,92 +375,110 @@ def _derive_url_filename(url: str, content_type: str, content_disposition: str, 
     return f"{stem}{ext}"
 
 
-@app.post("/api/convert-url", status_code=202, dependencies=[Depends(verify_token)])
-async def create_url_conversion(payload: ConvertUrlPayload) -> dict:
-    url = payload.url.strip()
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise HTTPException(status_code=400, detail="请输入有效的 http:// 或 https:// URL 地址")
-
-    limit = MAX_UPLOAD_MB * 1024 * 1024
+async def _download_url(raw_url: str, staged: Path, settings: Settings) -> tuple[str, str, str]:
+    current = raw_url
+    limit = settings.max_upload_mb * 1024**2
+    headers = {"User-Agent": "MarkItDown-Desktop/4.0", "Accept-Encoding": "identity"}
     try:
-        async with httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=30.0,
-            headers={"User-Agent": "MarkItDown-Desktop/3.0 (+https://github.com/microsoft/markitdown)"},
-        ) as client:
-            async with client.stream("GET", url) as resp:
-                resp.raise_for_status()
-                content_type = resp.headers.get("content-type", "")
-                content_disposition = resp.headers.get("content-disposition", "")
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in resp.aiter_bytes(chunk_size=256 * 1024):
-                    total += len(chunk)
-                    if total > limit:
-                        raise HTTPException(
-                            status_code=413, detail=f"远程资源超过 {MAX_UPLOAD_MB} MB 上限"
-                        )
-                    chunks.append(chunk)
-                content = b"".join(chunks)
-    except HTTPException:
-        raise
+        for hop in range(MAX_REDIRECTS + 1):
+            url, ip = await run_in_threadpool(validate_target, current, settings)
+            async with httpx.AsyncClient(follow_redirects=False, timeout=30.0,
+                                         trust_env=not settings.guard_remote_urls) as client:
+                async with client.stream("GET", **target_request(url, ip, headers)) as resp:
+                    location = resp.headers.get("location")
+                    if resp.status_code in REDIRECT_STATUSES and location:
+                        if hop == MAX_REDIRECTS:
+                            raise HTTPException(400, detail="远程 URL 重定向次数过多")
+                        current = urljoin(str(url), location)
+                        continue
+                    resp.raise_for_status()
+                    encoding = resp.headers.get("content-encoding", "identity").strip().lower()
+                    if encoding != "identity" and settings.enterprise:
+                        raise HTTPException(502, detail="远程服务器未返回请求的未压缩内容")
+                    total = 0
+                    chunks = resp.aiter_raw if encoding == "identity" else resp.aiter_bytes
+                    with staged.open("wb") as destination:
+                        async for chunk in chunks(chunk_size=256 * 1024):
+                            total += len(chunk)
+                            if total > limit:
+                                raise HTTPException(413, detail=f"远程资源超过 {settings.max_upload_mb} MB 上限")
+                            await run_in_threadpool(destination.write, chunk)
+                    if not total:
+                        raise HTTPException(400, detail="远程 URL 返回内容为空")
+                    return str(url), resp.headers.get("content-type", ""), resp.headers.get("content-disposition", "")
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(502, detail=f"抓取远程 URL 失败：HTTP {exc.response.status_code}") from exc
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"抓取远程 URL 失败: {exc}") from exc
+        raise HTTPException(502, detail="抓取远程 URL 失败：无法读取远程资源") from exc
+    raise AssertionError("Redirection loop must terminate")
 
-    if not content:
-        raise HTTPException(status_code=400, detail="远程 URL 返回内容为空")
 
-    filename = _derive_url_filename(url, content_type, content_disposition, content)
-    vlm_cfg = VlmConfig.from_dict_or_env(payload.vlm_config.model_dump() if payload.vlm_config else None)
+@router.post("/api/convert-url", status_code=202)
+async def create_url_conversion(payload: ConvertUrlPayload, request: Request, user: ConversionUser, manager: Tasks) -> dict:
+    settings = get_settings(request)
+    cfg = VlmConfig.from_dict_or_env(payload.vlm_config.model_dump() if payload.vlm_config else None, settings=settings)
     opts = ConversionOptions(
         page_range=payload.page_range.strip(),
         ocr_mode=payload.ocr_mode,
         extract_images=payload.extract_images,
         use_vlm=payload.use_vlm,
         frontmatter=payload.frontmatter,
-        vlm=vlm_cfg,
+        vlm=cfg,
     )
-    return task_manager.create_task(
-        filename=filename,
-        content=content,
-        engine=payload.engine,
-        options=opts,
-        source_url=url,
-    )
+    if opts.use_vlm:
+        await run_in_threadpool(validate_vlm_target, opts.vlm)
+    raw_url = payload.url.strip()
+    with TemporaryDirectory(dir=manager.data_dir, prefix=".download-") as temp_dir:
+        staged = Path(temp_dir) / "source"
+        url, content_type, content_disposition = await _download_url(raw_url, staged, settings)
+        with staged.open("rb") as source:
+            filename = _derive_url_filename(url, content_type, content_disposition, source.read(16384))
+        return await run_in_threadpool(_create_task, manager, request, user["id"], filename=filename,
+                                       content=staged, engine=payload.engine, options=opts, source_url=raw_url)
 
 
-@app.post("/api/tasks/batch-delete", dependencies=[Depends(verify_token)])
-def batch_delete_tasks(payload: BatchDeletePayload) -> dict:
+@router.post("/api/tasks/batch-delete")
+def batch_delete_tasks(payload: BatchDeletePayload, request: Request, user: CurrentUser, manager: Tasks) -> dict:
     deleted: list[str] = []
     for tid in payload.task_ids:
-        if task_manager.delete_task(tid):
+        if manager.delete_task(tid, owner_id=user["id"], ip=client_ip(request)):
             deleted.append(tid)
+    with manager.db.connect(write=True) as conn:
+        manager.db.audit(conn, "task.batch_delete", 200, user_id=user["id"], ip=client_ip(request), resource_type="task")
     return {"deleted": deleted}
 
 
-@app.get("/api/tasks", dependencies=[Depends(verify_token)])
-def list_tasks(q: str | None = Query(default=None), limit: int = Query(default=100, ge=1, le=500)) -> dict:
-    return {"tasks": task_manager.list_tasks(limit=limit, q=q)}
+@router.get("/api/tasks")
+def list_tasks(
+    user: CurrentUser, manager: Tasks, q: str | None = Query(default=None), status: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500), offset: int = Query(default=0, ge=0),
+) -> dict:
+    tasks, total = manager.list_task_page(limit=limit, offset=offset, q=q, status=status, owner_id=user["id"])
+    return {"tasks": tasks, "total": total}
 
 
-@app.get("/api/tasks/events", dependencies=[Depends(verify_token_or_query)])
-async def stream_task_events(request: Request) -> StreamingResponse:
-    sub_queue = task_manager.subscribe()
+@router.get("/api/tasks/events")
+async def stream_task_events(request: Request, user: StreamUser, manager: Tasks) -> StreamingResponse:
 
     async def _event_generator():
+        sub_queue = manager.subscribe(user["id"])
+        loop = asyncio.get_running_loop()
+        next_ping = loop.time() + 15
         try:
             yield f"data: {json.dumps({'type': 'connected'}, ensure_ascii=False)}\n\n"
             while True:
                 if await request.is_disconnected():
                     break
                 try:
-                    event = await asyncio.to_thread(sub_queue.get, True, 15.0)
+                    event = sub_queue.get_nowait()
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                 except queue.Empty:
-                    yield ": keep-alive\n\n"
+                    if loop.time() >= next_ping:
+                        yield ": keep-alive\n\n"
+                        next_ping = loop.time() + 15
+                    await asyncio.sleep(0.15)
         finally:
-            task_manager.unsubscribe(sub_queue)
+            manager.unsubscribe(sub_queue)
 
     return StreamingResponse(
         _event_generator(),
@@ -425,10 +491,10 @@ async def stream_task_events(request: Request) -> StreamingResponse:
     )
 
 
-@app.get("/api/tasks/export-zip", dependencies=[Depends(verify_token)])
-def export_tasks_zip(ids: str | None = Query(default=None)) -> Response:
+@router.get("/api/tasks/export-zip")
+def export_tasks_zip(user: CurrentUser, manager: Tasks, ids: str | None = Query(default=None)) -> Response:
     task_ids = [item.strip() for item in ids.split(",") if item.strip()] if ids else None
-    payload = task_manager.build_export_zip(task_ids=task_ids)
+    payload = manager.build_export_zip(task_ids=task_ids, owner_id=user["id"])
     if payload is None:
         raise HTTPException(status_code=404, detail="No completed tasks available for export")
     return Response(
@@ -438,24 +504,25 @@ def export_tasks_zip(ids: str | None = Query(default=None)) -> Response:
     )
 
 
-@app.get("/api/tasks/{task_id}", dependencies=[Depends(verify_token)])
-def get_task(task_id: str) -> dict:
-    task = task_manager.get_task(task_id, include_markdown=True)
+@router.get("/api/tasks/{task_id}")
+def get_task(task_id: str, user: CurrentUser, manager: Tasks) -> dict:
+    task = manager.get_task(task_id, include_markdown=True, owner_id=user["id"])
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
     return task
 
 
-@app.put("/api/tasks/{task_id}/markdown", dependencies=[Depends(verify_token)])
-def update_task_markdown(task_id: str, payload: UpdateMarkdownPayload) -> dict:
-    updated = task_manager.update_markdown(task_id, payload.markdown)
+@router.put("/api/tasks/{task_id}/markdown")
+def update_task_markdown(task_id: str, payload: UpdateMarkdownPayload, user: CurrentUser, manager: Tasks) -> dict:
+    updated = manager.update_markdown(task_id, payload.markdown, owner_id=user["id"])
     if updated is None:
-        raise HTTPException(status_code=404, detail="Completed task not found")
+        _missing_task(manager, task_id, user["id"], "Completed task not found")
     return updated
 
 
-@app.post("/api/tasks/{task_id}/retry", status_code=202, dependencies=[Depends(verify_token)])
-def retry_task(task_id: str, payload: RetryPayload | None = None) -> dict:
+@router.post("/api/tasks/{task_id}/retry", status_code=202)
+def retry_task(task_id: str, request: Request, user: CurrentUser, manager: Tasks, payload: RetryPayload | None = None) -> dict:
+    settings = get_settings(request)
     engine = payload.engine if payload else None
     opts: ConversionOptions | None = None
     if payload and any(
@@ -470,7 +537,7 @@ def retry_task(task_id: str, payload: RetryPayload | None = None) -> dict:
         )
     ):
         vlm_cfg = VlmConfig.from_dict_or_env(
-            payload.vlm_config.model_dump() if payload.vlm_config else None
+            payload.vlm_config.model_dump() if payload.vlm_config else None, settings=settings,
         )
         opts = ConversionOptions(
             page_range=(payload.page_range or "").strip(),
@@ -480,48 +547,56 @@ def retry_task(task_id: str, payload: RetryPayload | None = None) -> dict:
             frontmatter=False if payload.frontmatter is None else payload.frontmatter,
             vlm=vlm_cfg,
         )
-    retried = task_manager.retry_task(task_id, engine=engine, options=opts)
+    retried = manager.retry_task(task_id, engine=engine, options=opts, owner_id=user["id"], settings=settings)
     if retried is None:
-        raise HTTPException(status_code=404, detail="Task or source file not found")
+        _missing_task(manager, task_id, user["id"], "Task or source file not found")
     return retried
 
 
-@app.post("/api/tasks/{task_id}/cancel", dependencies=[Depends(verify_token)])
-def cancel_task(task_id: str) -> dict:
-    cancelled = task_manager.cancel_task(task_id)
+@router.post("/api/tasks/{task_id}/cancel")
+def cancel_task(task_id: str, user: CurrentUser, manager: Tasks) -> dict:
+    cancelled = manager.cancel_task(task_id, owner_id=user["id"])
     if cancelled is None:
         raise HTTPException(status_code=404, detail="Task not found")
     return cancelled
 
 
-@app.get("/api/tasks/{task_id}/download", dependencies=[Depends(verify_token)])
-def download_task(task_id: str) -> FileResponse:
-    found = task_manager.get_result_file(task_id)
+@router.get("/api/tasks/{task_id}/download")
+def download_task(task_id: str, user: CurrentUser, manager: Tasks) -> FileResponse:
+    found = manager.get_result_file(task_id, owner_id=user["id"])
     if found is None:
-        raise HTTPException(status_code=404, detail="Converted file not ready or not found")
+        _missing_task(manager, task_id, user["id"], "Converted file not ready or not found")
     path, download_name = found
     return FileResponse(path=path, media_type="text/markdown; charset=utf-8", filename=download_name)
 
 
-@app.get("/api/tasks/{task_id}/source", dependencies=[Depends(verify_token)])
-def get_task_source(task_id: str) -> FileResponse:
-    found = task_manager.get_source_file(task_id)
+def _inline_headers(mime_type: str | None) -> dict[str, str]:
+    headers = {"Cache-Control": "private, no-store"}
+    if mime_type in {"text/html", "application/xhtml+xml", "application/xml", "text/xml", "image/svg+xml"}:
+        headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
+    return headers
+
+
+@router.get("/api/tasks/{task_id}/source")
+def get_task_source(task_id: str, user: StreamUser, manager: Tasks) -> FileResponse:
+    found = manager.get_source_file(task_id, owner_id=user["id"])
     if found is None:
-        raise HTTPException(status_code=404, detail="Source file not found")
+        _missing_task(manager, task_id, user["id"], "Source file not found")
     path, original_name = found
     mime_type, _ = mimetypes.guess_type(original_name)
     return FileResponse(
         path=path,
         media_type=mime_type or "application/octet-stream",
         content_disposition_type="inline",
+        headers=_inline_headers(mime_type),
     )
 
 
-@app.get("/api/tasks/{task_id}/source-preview", dependencies=[Depends(verify_token)])
-def get_task_source_preview(task_id: str) -> dict:
-    found = task_manager.get_source_file(task_id)
+@router.get("/api/tasks/{task_id}/source-preview")
+def get_task_source_preview(task_id: str, user: CurrentUser, manager: Tasks) -> dict:
+    found = manager.get_source_file(task_id, owner_id=user["id"])
     if found is None:
-        raise HTTPException(status_code=404, detail="Source file not found")
+        _missing_task(manager, task_id, user["id"], "Source file not found")
     path, original_name = found
     try:
         return build_source_preview(path, original_name)
@@ -529,68 +604,147 @@ def get_task_source_preview(task_id: str) -> dict:
         raise HTTPException(status_code=500, detail=f"生成原文件预览失败: {exc}") from exc
 
 
-@app.get("/api/tasks/{task_id}/assets/{filename}", dependencies=[Depends(verify_token_or_query)])
-def get_task_asset(task_id: str, filename: str) -> FileResponse:
-    asset_path = task_manager.get_asset_file(task_id, filename)
+@router.get("/api/tasks/{task_id}/assets/{filename}")
+def get_task_asset(task_id: str, filename: str, user: StreamUser, manager: Tasks) -> FileResponse:
+    asset_path = manager.get_asset_file(task_id, filename, owner_id=user["id"])
     if asset_path is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
+        _missing_task(manager, task_id, user["id"], "Asset not found")
     mime_type, _ = mimetypes.guess_type(asset_path.name)
     return FileResponse(
         path=asset_path,
         media_type=mime_type or "application/octet-stream",
         content_disposition_type="inline",
+        headers=_inline_headers(mime_type),
     )
 
 
-@app.post("/api/tasks/{task_id}/assets/{filename}/analyze", dependencies=[Depends(verify_token)])
-def analyze_task_asset(task_id: str, filename: str, payload: AnalyzeAssetPayload | None = None) -> dict:
-    asset_path = task_manager.get_asset_file(task_id, filename)
+@router.post("/api/tasks/{task_id}/assets/{filename}/analyze")
+def analyze_task_asset(task_id: str, filename: str, request: Request, user: CurrentUser, manager: Tasks,
+                       payload: AnalyzeAssetPayload | None = None) -> dict:
+    asset_path = manager.get_asset_file(task_id, filename, owner_id=user["id"])
     if asset_path is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
+        _missing_task(manager, task_id, user["id"], "Asset not found")
     raw_cfg = payload.vlm_config.model_dump() if (payload and payload.vlm_config) else None
-    cfg = VlmConfig.from_dict_or_env(raw_cfg)
+    cfg = VlmConfig.from_dict_or_env(raw_cfg, settings=get_settings(request))
     if not cfg.base_url or not cfg.model:
         raise HTTPException(status_code=400, detail="请先在设置中配置 VLM Base URL 和模型名称")
     try:
         description = describe_image(asset_path, cfg, custom_prompt=payload.prompt if payload else None)
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="VLM 视觉解读失败：无法连接到模型服务") from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"VLM 视觉解读失败: {exc}") from exc
     return {"filename": asset_path.name, "model": cfg.model, "description": description}
 
 
-@app.post("/api/tasks/{task_id}/export-to-vault", dependencies=[Depends(verify_token)])
-def export_task_to_vault(task_id: str, payload: ExportVaultPayload) -> dict:
+def _vault_user(request: Request):
+    if get_settings(request).enterprise:
+        raise HTTPException(403, detail="多用户企业模式已禁用服务器本地路径写入，请使用导出 ZIP 或 Markdown")
+    return current_user(request)
+
+
+@router.post("/api/tasks/{task_id}/export-to-vault")
+def export_task_to_vault(task_id: str, payload: ExportVaultPayload, user: Annotated[dict, Depends(_vault_user)],
+                         manager: Tasks) -> dict:
     try:
-        return task_manager.export_to_vault(
+        return manager.export_to_vault(
             task_id,
             payload.vault_path,
             subfolder=payload.subfolder,
             include_frontmatter=payload.include_frontmatter,
             markdown_override=payload.markdown,
+            owner_id=user["id"],
         )
     except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        _missing_task(manager, task_id, user["id"], str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"写入知识库目录失败: {exc}") from exc
 
 
-@app.patch("/api/tasks/{task_id}", dependencies=[Depends(verify_token)])
-def update_task_meta(task_id: str, payload: RenamePayload) -> dict:
+@router.patch("/api/tasks/{task_id}")
+def update_task_meta(task_id: str, payload: RenamePayload, user: CurrentUser, manager: Tasks) -> dict:
     name: str | None = None
     if payload.filename is not None:
         name = Path(payload.filename.strip()).name
         if not name:
+            if manager.get_task(task_id, include_markdown=False, owner_id=user["id"]) is None:
+                _missing_task(manager, task_id, user["id"])
             raise HTTPException(status_code=400, detail="Invalid filename")
-    updated = task_manager.update_task_meta(task_id, filename=name, pinned=payload.pinned)
+    updated = manager.update_task_meta(task_id, filename=name, pinned=payload.pinned, owner_id=user["id"])
     if updated is None:
         raise HTTPException(status_code=404, detail="Task not found")
     return updated
 
 
-@app.delete("/api/tasks/{task_id}", dependencies=[Depends(verify_token)])
-def delete_task(task_id: str) -> dict:
-    if not task_manager.delete_task(task_id):
+@router.delete("/api/tasks/{task_id}")
+def delete_task(task_id: str, request: Request, user: CurrentUser, manager: Tasks) -> dict:
+    if not manager.delete_task(task_id, owner_id=user["id"], ip=client_ip(request)):
         raise HTTPException(status_code=404, detail="Task not found")
     return {"deleted": task_id}
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    runtimes: dict[tuple[Path, Path], TaskManager] = {}
+    runtime_lock = threading.Lock()
+
+    def get_runtime(config: Settings) -> TaskManager:
+        layout = (config.data_dir.resolve(), config.db_path)
+        with runtime_lock:
+            manager = runtimes.get(layout)
+            if manager is None:
+                config.signing_key()
+                db = Database(layout[1])
+                bootstrap_admin(db, config)
+                manager = TaskManager(layout[0], max_workers=config.max_workers, db=db, settings=config)
+                runtimes[layout] = manager
+            else:
+                bootstrap_admin(manager.db, config)
+            return manager
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        config = settings or Settings()
+        config.signing_key()
+        await run_in_threadpool(get_runtime, config)
+        logging.getLogger("uvicorn.access").addFilter(credential_query_filter)
+        try:
+            yield
+        finally:
+            with runtime_lock:
+                managers = list(runtimes.values())
+                runtimes.clear()
+            for manager in managers:
+                await run_in_threadpool(manager.close)
+
+    application = FastAPI(title="MarkItDown Multi-Platform Converter API", version=APP_VERSION, lifespan=lifespan)
+    application.state.settings = settings
+    application.state.get_runtime = get_runtime
+    application.state.limiter = SlidingWindowLimiter()
+    origins = [origin.strip() for origin in (settings or Settings()).cors_origins.split(",") if origin.strip()]
+    application.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=False,
+                               allow_methods=["*"], allow_headers=["*"])
+    application.add_middleware(SecurityHeadersMiddleware)
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        errors = [{key: value for key, value in error.items() if key not in {"input", "ctx"}} for error in exc.errors()]
+        return JSONResponse({"detail": errors}, status_code=422)
+
+    @application.exception_handler(TaskQuotaError)
+    async def task_quota_error(_request: Request, exc: TaskQuotaError) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
+
+    @application.exception_handler(500)
+    async def server_error(_request: Request, _exc: Exception) -> Response:
+        return Response("Internal Server Error", status_code=500, headers=SECURITY_HEADERS, media_type="text/plain")
+
+    application.include_router(auth_router)
+    application.include_router(router)
+    return application
+
+
+app = create_app()
