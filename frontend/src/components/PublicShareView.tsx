@@ -45,20 +45,17 @@ const SHARE_READER_TYPOGRAPHY: ReaderTypography = {
 
 function resolvePublicApiBaseUrl(configuredBaseUrl: string): string {
   try {
-    const hasSavedConfig = Boolean(localStorage.getItem("markitdown_v1_config"));
-    if (hasSavedConfig && configuredBaseUrl.trim()) {
-      return normalizeBaseUrl(configuredBaseUrl);
-    }
-    const { protocol, hostname, origin } = window.location;
+    const { protocol, hostname, port, origin } = window.location;
     const isHttp = protocol === "http:" || protocol === "https:";
-    const isLocalHost = hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
-    if (isHttp && !isLocalHost && origin) {
+    const isViteDev = (hostname === "localhost" || hostname === "127.0.0.1") && (port === "5173" || port === "1420");
+    if (isHttp && !isViteDev && origin) {
+      // Production / reverse-proxy deployment: always stay same-origin so share tokens are never sent to stale localStorage nodes.
       return normalizeBaseUrl(origin);
     }
   } catch {
-    // fallback to configured base URL
+    // fallback below
   }
-  return normalizeBaseUrl(configuredBaseUrl);
+  return normalizeBaseUrl(configuredBaseUrl || "http://127.0.0.1:8000");
 }
 
 function formatDateTime(iso?: string | null): string {

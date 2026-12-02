@@ -290,6 +290,8 @@ function WorkspaceApp() {
     setDirty(false);
     setSelectedTaskIds([]);
     setBatchMode(false);
+    setShareModalOpen(false);
+    setAdminConsoleOpen(false);
   }, [setBatchMode, setSelectedTaskIds]);
 
   const isEnterpriseServer =
@@ -2453,6 +2455,7 @@ function WorkspaceApp() {
         {/* Enterprise Account, API Keys & My Shares Modal */}
         {isEnterpriseServer && user && (
           <AccountModal
+            key={`account:${config.baseUrl}:${user.id}`}
             open={accountModalOpen}
             config={config}
             user={user}
@@ -2466,6 +2469,7 @@ function WorkspaceApp() {
         {/* Document Read-Only External Share Modal */}
         {isEnterpriseServer && selectedTask && selectedTask.status === "completed" && (
           <ShareModal
+            key={`share:${config.baseUrl}:${selectedTask.task_id}`}
             open={shareModalOpen}
             config={config}
             task={selectedTask}
@@ -2476,6 +2480,7 @@ function WorkspaceApp() {
         {/* Enterprise Admin Console Modal */}
         {isEnterpriseServer && user?.role === "admin" && (
           <AdminConsoleModal
+            key={`admin:${config.baseUrl}:${user.id}`}
             open={adminConsoleOpen}
             config={config}
             currentUser={user}

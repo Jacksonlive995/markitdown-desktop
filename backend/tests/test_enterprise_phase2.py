@@ -715,7 +715,7 @@ def test_admin_cannot_lock_out_self_or_last_admin(tmp_path: Path) -> None:
         assert client.get("/api/admin/overview", headers=headers).status_code == 200
 
         # 有第二个管理员后，才允许自我降级
-        client.patch(f"/api/admin/users/{bob['id']}", json={"role": "admin"}, headers=headers)
+        client.patch(f"/api/admin/users/{bob['user']['id']}", json={"role": "admin"}, headers=headers)
         allowed = client.patch(
             f"/api/admin/users/{alice['user']['id']}", json={"role": "member"}, headers=headers
         )
@@ -725,7 +725,7 @@ def test_admin_cannot_lock_out_self_or_last_admin(tmp_path: Path) -> None:
         # 新管理员（bob）同样不能停用最后一个活跃管理员（此时 alice 已是 member，bob 是唯一 admin）
         bob_headers = bearer(login(client, "bob").json())
         last_admin = client.patch(
-            f"/api/admin/users/{bob['id']}", json={"role": "member"}, headers=bob_headers
+            f"/api/admin/users/{bob['user']['id']}", json={"role": "member"}, headers=bob_headers
         )
         assert last_admin.status_code == 400, last_admin.text
 

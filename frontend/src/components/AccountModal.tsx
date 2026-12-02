@@ -1065,7 +1065,7 @@ export function AccountModal({
                             </div>
                           </div>
 
-                          {st.usable && (
+                          {!item.revoked_at && (
                             <Button
                               type="button"
                               variant="destructive"

@@ -158,10 +158,22 @@ class Database:
 
     @staticmethod
     def read_settings(conn: sqlite3.Connection, signing_key: bytes, keys: tuple[str, ...]) -> dict[str, Any]:
+        from cryptography.fernet import InvalidToken
+        import logging
+
         placeholders = ", ".join("?" for _ in keys)
         rows = conn.execute(f"SELECT key, value_encrypted FROM system_settings WHERE key IN ({placeholders})", keys)
         cipher = _settings_cipher(signing_key)
-        return {row["key"]: json.loads(cipher.decrypt(row["value_encrypted"].encode("ascii"))) for row in rows}
+        result: dict[str, Any] = {}
+        for row in rows:
+            try:
+                result[row["key"]] = json.loads(cipher.decrypt(row["value_encrypted"].encode("ascii")))
+            except (InvalidToken, ValueError):
+                logging.getLogger("markitdown.db").warning(
+                    "Unable to decrypt system setting %s (signing key may have rotated); falling back to default",
+                    row["key"],
+                )
+        return result
 
     @staticmethod
     def write_settings(conn: sqlite3.Connection, signing_key: bytes, values: dict[str, Any], user_id: str) -> None:

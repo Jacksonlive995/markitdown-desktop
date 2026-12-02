@@ -483,8 +483,13 @@ export function AdminConsoleModal({
       vlm_prompt: vlmPrompt.trim(),
     };
 
-    if (vlmApiKeyInput.trim()) {
-      payload.vlm_api_key = vlmApiKeyInput.trim();
+    const trimmedKey = vlmApiKeyInput.trim();
+    if (trimmedKey === "__CLEAR__") {
+      setSettingsError("如需清除托管密钥，请点击右侧专用「清除托管密钥」按钮");
+      return;
+    }
+    if (trimmedKey) {
+      payload.vlm_api_key = trimmedKey;
     }
 
     setSavingSettings(true);
@@ -503,6 +508,7 @@ export function AdminConsoleModal({
   };
 
   const handleClearManagedVlmKey = async () => {
+    if (savingSettings || clearingVlmKey) return;
     setClearingVlmKey(true);
     setSettingsError(null);
     try {

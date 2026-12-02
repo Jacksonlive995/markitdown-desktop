@@ -31,7 +31,11 @@ class Settings(BaseSettings):
     rate_limit_enabled: bool = True
     rate_limit_auth_per_min: int = Field(default=20, gt=0)
     rate_limit_convert_per_min: int = Field(default=30, gt=0)
-    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,tauri://localhost,http://tauri.localhost"
+    cors_origins: str = (
+        "http://localhost:5173,http://127.0.0.1:5173,"
+        "http://localhost:1420,http://127.0.0.1:1420,"
+        "tauri://localhost,http://tauri.localhost"
+    )
     api_token: SecretStr = SecretStr("")
     admin_bootstrap_username: str = ""
     admin_bootstrap_email: str = ""

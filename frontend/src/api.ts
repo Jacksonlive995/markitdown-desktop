@@ -520,7 +520,7 @@ export async function uploadFile(
     form.append("page_range", options.pageRange || "");
     form.append("ocr_mode", options.ocrMode || "auto");
     form.append("extract_images", String(options.extractImages));
-    form.append("use_vlm", String(options.useVlm && config.vlmEnabled));
+    form.append("use_vlm", String(options.useVlm));
     form.append("frontmatter", String(options.frontmatter));
     if (options.useVlm && config.vlmEnabled) {
       form.append("vlm_config", JSON.stringify(buildVlmPayload(config)));
@@ -585,7 +585,7 @@ export async function convertUrl(
         page_range: options?.pageRange || "",
         ocr_mode: options?.ocrMode || "auto",
         extract_images: options?.extractImages ?? true,
-        use_vlm: Boolean(options?.useVlm && config.vlmEnabled),
+        use_vlm: Boolean(options?.useVlm),
         frontmatter: options?.frontmatter ?? false,
         vlm_config: options?.useVlm && config.vlmEnabled ? buildVlmPayload(config) : null,
       }),
@@ -714,7 +714,7 @@ export async function retryTask(
     body.page_range = options.pageRange || "";
     body.ocr_mode = options.ocrMode || "auto";
     body.extract_images = options.extractImages;
-    body.use_vlm = Boolean(options.useVlm && config.vlmEnabled);
+    body.use_vlm = Boolean(options.useVlm);
     body.frontmatter = options.frontmatter;
     if (options.useVlm && config.vlmEnabled) {
       body.vlm_config = buildVlmPayload(config);

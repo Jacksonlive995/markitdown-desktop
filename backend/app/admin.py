@@ -212,8 +212,12 @@ def audit_logs(request: Request, _admin: AdminUser, action: str = "", user_id: s
     clauses = []
     params = []
     if action:
-        clauses.append("l.action = ?")
-        params.append(action)
+        if action.endswith("."):
+            clauses.append("l.action LIKE ?")
+            params.append(f"{action}%")
+        else:
+            clauses.append("l.action = ?")
+            params.append(action)
     if user_id:
         clauses.append("l.user_id = ?")
         params.append(user_id)

@@ -120,7 +120,22 @@ def revoke_share(share_id: str, request: Request, user: CurrentUser) -> dict:
 def public_share_rate_limit(request: Request) -> None:
     settings = get_settings(request)
     if settings.rate_limit_enabled:
-        request.app.state.limiter.check("public_share", client_ip(request) or "unknown", settings.rate_limit_convert_per_min)
+        request.app.state.limiter.check(
+            "public_share",
+            client_ip(request) or "unknown",
+            max(60, settings.rate_limit_convert_per_min * 2),
+        )
+
+
+def public_share_asset_rate_limit(token: str, request: Request) -> None:
+    settings = get_settings(request)
+    if settings.rate_limit_enabled:
+        subject = f"{client_ip(request) or 'unknown'}:{token[:16]}"
+        request.app.state.limiter.check(
+            "public_share_asset",
+            subject,
+            max(180, settings.rate_limit_convert_per_min * 6),
+        )
 
 
 def _valid_share(conn: sqlite3.Connection, token: str) -> sqlite3.Row:
@@ -128,7 +143,7 @@ def _valid_share(conn: sqlite3.Connection, token: str) -> sqlite3.Row:
         """SELECT s.*, t.filename, t.engine_used, t.assets_json, t.source_url, u.display_name AS owner_display_name
            FROM share_links s JOIN tasks t ON t.task_id = s.task_id AND t.owner_id = s.owner_id
            JOIN users u ON u.id = s.owner_id
-           WHERE s.token = ? AND t.status = 'completed' AND s.revoked_at IS NULL
+           WHERE s.token = ? AND t.status = 'completed' AND s.revoked_at IS NULL AND u.is_active = 1
              AND (s.expires_at IS NULL OR s.expires_at > ?)""",
         (token, now_iso()),
     ).fetchone()
@@ -167,7 +182,7 @@ def public_share(token: str, manager: Tasks) -> dict:
                       "assets": json.loads(share["assets_json"])}, "markdown": markdown}
 
 
-@router.get("/shares/{token}/assets/{filename}", dependencies=[Depends(public_share_rate_limit)])
+@router.get("/shares/{token}/assets/{filename}", dependencies=[Depends(public_share_asset_rate_limit)])
 def public_asset(token: str, filename: str, manager: Tasks) -> FileResponse:
     with manager.db.connect() as conn:
         share = _valid_share(conn, token)
@@ -175,7 +190,8 @@ def public_asset(token: str, filename: str, manager: Tasks) -> FileResponse:
             or filename not in json.loads(share["assets_json"])):
         raise HTTPException(404, detail="Asset not found")
     path = manager.get_asset_file(share["task_id"], filename, owner_id=share["owner_id"])
-    if path is None or path.parent != manager.tasks_dir / share["task_id"] / "assets":
+    expected_assets_dir = (manager.tasks_dir / share["task_id"] / "assets").resolve()
+    if path is None or path.parent.resolve() != expected_assets_dir:
         raise HTTPException(404, detail="Asset not found")
     mime_type, _ = mimetypes.guess_type(path.name)
     return FileResponse(path, media_type=mime_type or "application/octet-stream", headers=inline_headers(mime_type))
