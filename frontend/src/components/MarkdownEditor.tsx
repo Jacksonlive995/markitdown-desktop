@@ -63,6 +63,7 @@ interface MarkdownEditorProps {
   typography: ReaderTypography;
   config?: ServerConfig;
   taskId?: string;
+  streamTicket?: string | null;
   onAnalyzeAsset?: (assetFilename: string) => Promise<void>;
 }
 
@@ -115,6 +116,7 @@ export function MarkdownEditor({
   typography,
   config,
   taskId,
+  streamTicket,
   onAnalyzeAsset,
 }: MarkdownEditorProps) {
   const cmRef = useRef<ReactCodeMirrorRef | null>(null);
@@ -628,6 +630,7 @@ export function MarkdownEditor({
                 typography={typography}
                 config={config}
                 taskId={taskId}
+                streamTicket={streamTicket}
                 onAnalyzeAsset={onAnalyzeAsset}
               />
             </div>

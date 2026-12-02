@@ -189,19 +189,43 @@ export function SettingsModal({ open, config, health, onSave, onClose }: Setting
   };
 
   const displayHealth = testResult?.health ?? health;
+  const isEnterpriseServer =
+    displayHealth?.deployment_mode === "enterprise" || displayHealth?.auth_mode === "jwt";
+  const vaultExportEnabled = displayHealth
+    ? displayHealth.features
+      ? displayHealth.features.includes("vault_export")
+      : displayHealth.deployment_mode !== "enterprise"
+    : draft.mode === "local";
+
+  useEffect(() => {
+    if (!vaultExportEnabled && activeTab === "vault") {
+      setActiveTab("server");
+    }
+  }, [vaultExportEnabled, activeTab]);
 
   return (
     <Dialog open={open} onOpenChange={(v) => !v && onClose()}>
       <DialogContent className="max-w-xl max-h-[90vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>服务部署、AI 视觉模型与知识库设置</DialogTitle>
+          <DialogTitle>
+            {vaultExportEnabled
+              ? "服务部署、AI 视觉模型与知识库设置"
+              : "服务部署与 AI 视觉模型设置"}
+          </DialogTitle>
           <DialogDescription>
-            配置本机/远程后端、OpenAI 兼容多模态 VLM 视觉模型以及 Obsidian 知识库导出目录，点击「保存并应用」生效
+            {vaultExportEnabled
+              ? "配置本机/远程后端、OpenAI 兼容多模态 VLM 视觉模型以及 Obsidian 知识库导出目录，点击「保存并应用」生效"
+              : "配置企业/本机后端地址与 OpenAI 兼容多模态 VLM 视觉模型（企业多用户模式已禁用本地路径写入，请使用导出 ZIP / Markdown）"}
           </DialogDescription>
         </DialogHeader>
 
         {/* Top Segmented Tabs */}
-        <div className="grid grid-cols-3 rounded-xl bg-secondary p-1 text-xs">
+        <div
+          className={cn(
+            "grid rounded-xl bg-secondary p-1 text-xs",
+            vaultExportEnabled ? "grid-cols-3" : "grid-cols-2",
+          )}
+        >
           <button
             type="button"
             onClick={() => setActiveTab("server")}
@@ -228,19 +252,21 @@ export function SettingsModal({ open, config, health, onSave, onClose }: Setting
             <Sparkles className="h-3.5 w-3.5 text-primary" />
             <span>AI 视觉 (VLM)</span>
           </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("vault")}
-            className={cn(
-              "inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-all",
-              activeTab === "vault"
-                ? "bg-card text-foreground shadow-2xs"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            <BookMarked className="h-3.5 w-3.5" />
-            <span>Obsidian 知识库</span>
-          </button>
+          {vaultExportEnabled && (
+            <button
+              type="button"
+              onClick={() => setActiveTab("vault")}
+              className={cn(
+                "inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 font-medium transition-all",
+                activeTab === "vault"
+                  ? "bg-card text-foreground shadow-2xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <BookMarked className="h-3.5 w-3.5" />
+              <span>Obsidian 知识库</span>
+            </button>
+          )}
         </div>
 
         {/* ============================================================ */}
@@ -385,17 +411,24 @@ export function SettingsModal({ open, config, health, onSave, onClose }: Setting
               <div className="space-y-1">
                 <label className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
                   <KeyRound className="h-3.5 w-3.5" />
-                  <span>API Token（可选，与 API_TOKEN 一致）</span>
+                  <span>
+                    {isEnterpriseServer
+                      ? "API Token（仅单机模式使用）"
+                      : "API Token（可选，与 API_TOKEN 一致）"}
+                  </span>
                 </label>
                 <input
                   type="password"
                   value={draft.token}
+                  disabled={isEnterpriseServer}
                   onChange={(e) => {
                     setDraft({ ...draft, token: e.target.value });
                     setTestResult(null);
                   }}
-                  placeholder="未开启鉴权可留空"
-                  className="h-8 w-full rounded-lg border border-border bg-background px-3 text-xs text-foreground outline-none focus:border-primary"
+                  placeholder={
+                    isEnterpriseServer ? "企业模式已自动启用账号 JWT 鉴权" : "未开启鉴权可留空"
+                  }
+                  className="h-8 w-full rounded-lg border border-border bg-background px-3 text-xs text-foreground outline-none focus:border-primary disabled:opacity-55"
                 />
               </div>
             </div>
@@ -454,7 +487,9 @@ export function SettingsModal({ open, config, health, onSave, onClose }: Setting
                         <XCircle className="h-3.5 w-3.5" />
                         <span>
                           {testResult.authOk === false
-                            ? "连接成功但 API Token 鉴权失败"
+                            ? isEnterpriseServer
+                              ? "连接成功，当前会话已过期，请保存后重新登录"
+                              : "连接成功但 API Token 鉴权失败"
                             : testResult.error}
                         </span>
                       </>
@@ -477,7 +512,11 @@ export function SettingsModal({ open, config, health, onSave, onClose }: Setting
                     <Badge variant="secondary">API v{displayHealth.version}</Badge>
                   )}
                   <Badge variant="outline">
-                    {displayHealth.auth_required ? "已启用 Token 鉴权" : "免鉴权模式"}
+                    {displayHealth.auth_mode === "jwt" || displayHealth.deployment_mode === "enterprise"
+                      ? "企业多用户 JWT 鉴权"
+                      : displayHealth.auth_required
+                        ? "已启用 Token 鉴权"
+                        : "免鉴权模式"}
                   </Badge>
                 </div>
               ) : (
@@ -735,7 +774,7 @@ export function SettingsModal({ open, config, health, onSave, onClose }: Setting
         {/* ============================================================ */}
         {/* Tab 3: Obsidian / Local Knowledge Base Vault Export          */}
         {/* ============================================================ */}
-        {activeTab === "vault" && (
+        {vaultExportEnabled && activeTab === "vault" && (
           <div className="space-y-4 py-1">
             <div className="rounded-xl border border-primary/25 bg-primary/[0.05] p-3.5 text-xs leading-relaxed text-foreground">
               <div className="mb-1 flex items-center gap-1.5 font-semibold">

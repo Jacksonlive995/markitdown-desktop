@@ -36,6 +36,7 @@ interface CommandPaletteProps {
   onExportMd: () => void;
   onExportHtml: () => void;
   onExportToVault: () => void;
+  vaultExportEnabled?: boolean;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
   dark: boolean;
@@ -56,6 +57,7 @@ export function CommandPalette({
   onExportMd,
   onExportHtml,
   onExportToVault,
+  vaultExportEnabled = true,
   onToggleTheme,
   onOpenSettings,
   dark,
@@ -107,7 +109,11 @@ export function CommandPalette({
             <Command.Input
               value={query}
               onValueChange={setQuery}
-              placeholder="全文搜索文档正文、切换模式、一键入库 Obsidian 或执行排版命令..."
+              placeholder={
+                vaultExportEnabled
+                  ? "全文搜索文档正文、切换模式、一键入库 Obsidian 或执行排版命令..."
+                  : "全文搜索文档正文、切换模式、导出 ZIP / Markdown 或执行排版命令..."
+              }
               className="w-full bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
             />
           </div>
@@ -142,13 +148,15 @@ export function CommandPalette({
                 heading={`当前文档：${selectedTask.filename}`}
                 className="mt-1 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-muted-foreground"
               >
-                <Command.Item
-                  onSelect={() => runAndClose(onExportToVault)}
-                  className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 cursor-default select-none aria-selected:bg-primary aria-selected:text-primary-foreground"
-                >
-                  <BookMarked className="h-4 w-4" />
-                  <span>一键存入知识库 (Obsidian Vault)</span>
-                </Command.Item>
+                {vaultExportEnabled && (
+                  <Command.Item
+                    onSelect={() => runAndClose(onExportToVault)}
+                    className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 cursor-default select-none aria-selected:bg-primary aria-selected:text-primary-foreground"
+                  >
+                    <BookMarked className="h-4 w-4" />
+                    <span>一键存入知识库 (Obsidian Vault)</span>
+                  </Command.Item>
+                )}
                 <Command.Item
                   onSelect={() => runAndClose(() => onSwitchMode("read"))}
                   className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 cursor-default select-none aria-selected:bg-primary aria-selected:text-primary-foreground"
@@ -248,7 +256,11 @@ export function CommandPalette({
                 className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 cursor-default select-none aria-selected:bg-primary aria-selected:text-primary-foreground"
               >
                 <Settings className="h-4 w-4" />
-                <span>打开服务、VLM 模型与 Obsidian 知识库设置</span>
+                <span>
+                  {vaultExportEnabled
+                    ? "打开服务、VLM 模型与 Obsidian 知识库设置"
+                    : "打开服务与 AI 视觉 (VLM) 设置"}
+                </span>
               </Command.Item>
             </Command.Group>
           </Command.List>

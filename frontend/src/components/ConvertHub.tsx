@@ -246,13 +246,19 @@ export function ConvertHub({
           <div className="space-y-1">
             <div className="inline-flex items-center gap-1.5 rounded-full bg-primary/10 px-2.5 py-0.5 text-[11px] font-semibold text-primary">
               <Layers className="h-3 w-3" />
-              <span>MarkItDown Desktop Studio v3.0</span>
+              <span>
+                {health?.deployment_mode === "enterprise"
+                  ? `MarkItDown Enterprise Studio v${health.version || "4.0"}`
+                  : `MarkItDown Desktop Studio v${health?.version || "4.0"}`}
+              </span>
             </div>
             <h1 className="text-xl font-bold tracking-tight text-foreground sm:text-2xl">
               全格式文档转 Markdown 工作台
             </h1>
             <p className="text-xs text-muted-foreground sm:text-[13px]">
-              支持 Office 全家桶、学术论文 PDF、插图资源提取、VLM 视觉解读、URL 网页抓取与一键写入 Obsidian 知识库
+              {health && !health.features?.includes("vault_export")
+                ? "支持 Office 全家桶、学术论文 PDF、插图资源提取、VLM 视觉解读、URL 网页抓取与 ZIP / Markdown 多格式导出"
+                : "支持 Office 全家桶、学术论文 PDF、插图资源提取、VLM 视觉解读、URL 网页抓取与一键写入 Obsidian 知识库"}
             </p>
           </div>
 
