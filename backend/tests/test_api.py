@@ -1,15 +1,29 @@
 from __future__ import annotations
 
 import io
+import os
+import tempfile
 import time
 import zipfile
 
-from docx import Document
-from fastapi.testclient import TestClient
-from openpyxl import Workbook
-from reportlab.pdfgen import canvas
+# --- v3.0 单机回归测试的环境隔离（必须在导入 app.main 之前完成） -----------------
+# Phase 1 起后端默认 DEPLOYMENT_MODE=enterprise（多用户 JWT 安全模式），而这 12 项测试
+# 验证的是本机单机能力，因此固定为 local 模式：无 API_TOKEN → auth_mode=none、免登录、
+# 回落到内置 local-user，且 features 含 vault_export（Obsidian 写入测试需要）。
+# ALLOW_PRIVATE_URLS=true 放行 127.0.0.1 本地 HTTP 测试服务；RATE_LIMIT_ENABLED=false
+# 避免批量请求触发 429；DATA_DIR 指向独立临时目录，避免污染仓库数据。
+os.environ["DEPLOYMENT_MODE"] = "local"
+os.environ["ALLOW_PRIVATE_URLS"] = "true"
+os.environ["RATE_LIMIT_ENABLED"] = "false"
+os.environ["API_TOKEN"] = ""
+os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="markitdown-local-regression-")
 
-from app.main import app
+from docx import Document  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from openpyxl import Workbook  # noqa: E402
+from reportlab.pdfgen import canvas  # noqa: E402
+
+from app.main import app  # noqa: E402
 
 client = TestClient(app)
 
