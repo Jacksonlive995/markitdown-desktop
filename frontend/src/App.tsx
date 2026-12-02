@@ -15,8 +15,10 @@ import {
   FileCode2,
   FileText,
   FolderOpen,
+  HardDrive,
   Layers,
   Loader2,
+  LogOut,
   Moon,
   MoreHorizontal,
   PanelLeft,
@@ -28,12 +30,16 @@ import {
   Save,
   Settings,
   Share2,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   SplitSquareHorizontal,
   Sun,
   Trash2,
+  User,
+  UserCog,
   XCircle,
+  Zap,
 } from "lucide-react";
 import {
   analyzeTaskAsset,
@@ -47,16 +53,23 @@ import {
   downloadLocalMarkdown,
   downloadLocalTxt,
   exportTaskToVault,
+  fetchCurrentUser,
   fetchHealth,
+  fetchStreamTicket,
   getTask,
   listTasks,
+  logoutAccount,
+  normalizeBaseUrl,
   printDocumentAsPdf,
+  refreshSessionSingleFlight,
   retryTask,
   subscribeTaskEvents,
   updateTaskMarkdown,
   updateTaskMeta,
   uploadFile,
 } from "./api";
+import { AccountModal, getUserInitials } from "./components/AccountModal";
+import { AuthScreen } from "./components/AuthScreen";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConvertHub } from "./components/ConvertHub";
 import { InspectorPanel } from "./components/InspectorPanel";
@@ -81,10 +94,13 @@ import {
   DropdownMenuTrigger,
 } from "./components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
+import { useAuthStore } from "./stores/auth-store";
 import { useUiStore } from "./stores/ui-store";
 import type {
+  AuthTokenResponse,
   CleanupAction,
   ConversionTask,
+  DeploymentMode,
   EngineChoice,
   HealthResponse,
   WorkspaceMode,
@@ -167,11 +183,25 @@ export default function App() {
     setActiveHeadingId,
   } = useUiStore();
 
+  const {
+    accessToken,
+    user,
+    streamTicket,
+    syncServerBaseUrl,
+    setSession,
+    clearSession,
+    setUser,
+    setStreamTicket,
+  } = useAuthStore();
+
   const [systemDark, setSystemDark] = useState<boolean>(
     () => window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false,
   );
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthOnline, setHealthOnline] = useState<boolean>(false);
+  const [authBootstrapping, setAuthBootstrapping] = useState<boolean>(true);
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [accountModalOpen, setAccountModalOpen] = useState<boolean>(false);
 
   const [tasks, setTasks] = useState<ConversionTask[]>([]);
   const [searchHits, setSearchHits] = useState<ConversionTask[] | null>(null);
@@ -194,11 +224,27 @@ export default function App() {
   const selectedIdRef = useRef<string | null>(null);
   const dirtyRef = useRef(false);
   const autoStartAttemptedRef = useRef(false);
+  const lastTicketErrorRefreshRef = useRef(0);
 
   selectedIdRef.current = selectedId;
   dirtyRef.current = dirty;
 
+  const isEnterpriseServer =
+    health?.deployment_mode === "enterprise" || health?.auth_mode === "jwt";
+  const isAuthenticated = !isEnterpriseServer || Boolean(accessToken && user);
+  const vaultExportEnabled = health
+    ? health.features
+      ? health.features.includes("vault_export")
+      : health.deployment_mode !== "enterprise"
+    : config.mode === "local";
+  const activeStreamTicket = isEnterpriseServer ? streamTicket : null;
+
   const canWebShare = typeof navigator !== "undefined" && typeof navigator.share === "function";
+
+  // Keep auth store aligned with the active server baseUrl
+  useEffect(() => {
+    syncServerBaseUrl(config.baseUrl);
+  }, [config.baseUrl, syncServerBaseUrl]);
 
   // Listen to OS dark mode changes
   useEffect(() => {
@@ -220,15 +266,69 @@ export default function App() {
     );
   }, [effectiveDark]);
 
-  // Refresh server health & tasks when committed config changes
+  const refreshUserProfileQuietly = useCallback(async () => {
+    if (!isEnterpriseServer) return;
+    const state = useAuthStore.getState();
+    if (!state.accessToken) return;
+    try {
+      const me = await fetchCurrentUser(config);
+      setUser(me);
+    } catch {
+      // ignore transient quota refresh error
+    }
+  }, [config, isEnterpriseServer, setUser]);
+
+  // Refresh server health, auth session & tasks when committed config changes
   const refreshServer = useCallback(
     async (silent = false) => {
+      const normalizedUrl = normalizeBaseUrl(config.baseUrl);
+      syncServerBaseUrl(normalizedUrl);
+      setServerError(null);
       try {
         const h = await fetchHealth(config);
         setHealth(h);
         setHealthOnline(true);
-        const list = await listTasks(config);
-        setTasks(list);
+
+        const enterprise = h.deployment_mode === "enterprise" || h.auth_mode === "jwt";
+        if (enterprise) {
+          const authState = useAuthStore.getState();
+          let sessionActive = false;
+
+          if (authState.accessToken) {
+            try {
+              const me = await fetchCurrentUser(config);
+              setUser(me);
+              sessionActive = true;
+            } catch {
+              clearSession(normalizedUrl);
+            }
+          } else if (authState.refreshToken) {
+            const refreshed = await refreshSessionSingleFlight(config);
+            if (refreshed?.access_token) {
+              sessionActive = true;
+            }
+          }
+
+          if (!sessionActive) {
+            setTasks([]);
+            setSelectedId(null);
+            setSelectedTask(null);
+            return;
+          }
+
+          try {
+            const issued = await fetchStreamTicket(config);
+            setStreamTicket(issued.ticket, issued.expires_in, normalizedUrl);
+          } catch {
+            // ticket effect will retry
+          }
+
+          const list = await listTasks(config);
+          setTasks(list);
+        } else {
+          const list = await listTasks(config);
+          setTasks(list);
+        }
       } catch (err) {
         // In Tauri local mode, attempt once to start local backend automatically
         if (config.mode === "local" && !autoStartAttemptedRef.current) {
@@ -241,21 +341,77 @@ export default function App() {
             return;
           }
         }
+        const message =
+          err instanceof Error ? err.message : "无法连接到后端服务，请检查设置中的服务地址";
         setHealth(null);
         setHealthOnline(false);
+        setServerError(message);
         if (!silent) {
-          toast.error(
-            err instanceof Error ? err.message : "无法连接到后端服务，请检查设置中的服务地址",
-          );
+          toast.error(message);
         }
+      } finally {
+        setAuthBootstrapping(false);
       }
     },
-    [config],
+    [config, syncServerBaseUrl, setUser, clearSession, setStreamTicket],
   );
 
   useEffect(() => {
     refreshServer(true);
   }, [refreshServer]);
+
+  // Clear workspace data if enterprise session is cleared/expired
+  useEffect(() => {
+    if (isEnterpriseServer && !accessToken) {
+      setTasks([]);
+      setSearchHits(null);
+      setSelectedId(null);
+      setSelectedTask(null);
+      setDraftMarkdown("");
+      setDirty(false);
+      setAccountModalOpen(false);
+      setCommandOpen(false);
+    }
+  }, [isEnterpriseServer, accessToken, setCommandOpen]);
+
+  // Periodic stream-ticket auto-renewal for Enterprise SSE / assets / source preview
+  useEffect(() => {
+    if (!healthOnline || !isEnterpriseServer || !accessToken || !user) return;
+
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const renewTicket = async () => {
+      try {
+        const res = await fetchStreamTicket(config);
+        if (cancelled) return;
+        setStreamTicket(res.ticket, res.expires_in, config.baseUrl);
+        const renewDelayMs = Math.max(30_000, (res.expires_in - 45) * 1000);
+        timerId = window.setTimeout(renewTicket, renewDelayMs);
+      } catch {
+        if (!cancelled) {
+          timerId = window.setTimeout(renewTicket, 20_000);
+        }
+      }
+    };
+
+    const currentState = useAuthStore.getState();
+    const remainingMs =
+      currentState.streamTicket && currentState.streamTicketExpiresAt
+        ? currentState.streamTicketExpiresAt - Date.now()
+        : 0;
+
+    if (remainingMs > 45_000) {
+      timerId = window.setTimeout(renewTicket, remainingMs - 45_000);
+    } else {
+      renewTicket();
+    }
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [healthOnline, isEnterpriseServer, accessToken, user?.id, config, setStreamTicket]);
 
   // Desktop notification helper when background tasks finish
   const notifyTaskDone = useCallback(
@@ -276,52 +432,80 @@ export default function App() {
 
   // Real-time SSE live updates for task progress & status changes
   useEffect(() => {
-    if (!healthOnline) return;
-    const unsubscribe = subscribeTaskEvents(config, (evt) => {
-      if (!evt.task) return;
-      const incoming = evt.task;
+    if (!healthOnline || !isAuthenticated) return;
+    if (isEnterpriseServer && !streamTicket) return;
 
-      if (evt.type === "task_deleted") {
-        setTasks((prev) => prev.filter((t) => t.task_id !== incoming.task_id));
+    const unsubscribe = subscribeTaskEvents(
+      config,
+      (evt) => {
+        if (!evt.task) return;
+        const incoming = evt.task;
+
+        if (evt.type === "task_deleted") {
+          setTasks((prev) => prev.filter((t) => t.task_id !== incoming.task_id));
+          if (selectedIdRef.current === incoming.task_id) {
+            setSelectedId(null);
+          }
+          refreshUserProfileQuietly();
+          return;
+        }
+
+        setTasks((prev) => {
+          const exists = prev.some((t) => t.task_id === incoming.task_id);
+          if (exists) {
+            return prev.map((t) => (t.task_id === incoming.task_id ? { ...t, ...incoming } : t));
+          }
+          return [incoming, ...prev];
+        });
+
         if (selectedIdRef.current === incoming.task_id) {
-          setSelectedId(null);
+          if (evt.type === "task_completed") {
+            getTask(config, incoming.task_id)
+              .then((detail) => {
+                setSelectedTask(detail);
+                if (!dirtyRef.current) {
+                  setDraftMarkdown(detail.markdown ?? "");
+                }
+              })
+              .catch(() => {});
+          } else {
+            setSelectedTask((prev) => (prev ? { ...prev, ...incoming } : incoming));
+          }
         }
-        return;
-      }
 
-      setTasks((prev) => {
-        const exists = prev.some((t) => t.task_id === incoming.task_id);
-        if (exists) {
-          return prev.map((t) => (t.task_id === incoming.task_id ? { ...t, ...incoming } : t));
-        }
-        return [incoming, ...prev];
-      });
-
-      if (selectedIdRef.current === incoming.task_id) {
         if (evt.type === "task_completed") {
-          getTask(config, incoming.task_id)
-            .then((detail) => {
-              setSelectedTask(detail);
-              if (!dirtyRef.current) {
-                setDraftMarkdown(detail.markdown ?? "");
-              }
-            })
-            .catch(() => {});
-        } else {
-          setSelectedTask((prev) => (prev ? { ...prev, ...incoming } : incoming));
+          notifyTaskDone(incoming);
+          refreshUserProfileQuietly();
         }
-      }
-
-      if (evt.type === "task_completed") {
-        notifyTaskDone(incoming);
-      }
-    });
+      },
+      () => {
+        if (!isEnterpriseServer) return;
+        const now = Date.now();
+        if (now - lastTicketErrorRefreshRef.current < 15_000) return;
+        lastTicketErrorRefreshRef.current = now;
+        fetchStreamTicket(config)
+          .then((res) => setStreamTicket(res.ticket, res.expires_in, config.baseUrl))
+          .catch(() => {});
+      },
+      activeStreamTicket,
+    );
 
     return unsubscribe;
-  }, [config, healthOnline, notifyTaskDone]);
+  }, [
+    config,
+    healthOnline,
+    isAuthenticated,
+    isEnterpriseServer,
+    streamTicket,
+    activeStreamTicket,
+    notifyTaskDone,
+    refreshUserProfileQuietly,
+    setStreamTicket,
+  ]);
 
   // Fallback polling for active tasks (if SSE ever drops)
   useEffect(() => {
+    if (!healthOnline || !isAuthenticated) return;
     const hasPending = tasks.some(
       (t) => t.status === "queued" || t.status === "processing",
     );
@@ -344,10 +528,11 @@ export default function App() {
     }, 3000);
 
     return () => window.clearInterval(timer);
-  }, [tasks, config, selectedId, dirty]);
+  }, [tasks, config, selectedId, dirty, healthOnline, isAuthenticated]);
 
   // Full-text backend search (filename + Markdown body content)
   useEffect(() => {
+    if (!isAuthenticated) return;
     const q = searchQuery.trim();
     if (!q) {
       setSearchHits(null);
@@ -372,11 +557,11 @@ export default function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [config, searchQuery]);
+  }, [config, searchQuery, isAuthenticated]);
 
   // Load selected task details
   useEffect(() => {
-    if (!selectedId) {
+    if (!selectedId || !isAuthenticated) {
       setSelectedTask(null);
       setDraftMarkdown("");
       setDirty(false);
@@ -398,7 +583,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [config, selectedId]);
+  }, [config, selectedId, isAuthenticated]);
 
   // Save markdown handler
   const handleSaveMarkdown = useCallback(
@@ -449,6 +634,7 @@ export default function App() {
 
   // Global keyboard shortcuts
   useEffect(() => {
+    if (!isAuthenticated) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === "k") {
@@ -474,6 +660,7 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    isAuthenticated,
     handleSaveMarkdown,
     selectedTask,
     setCommandOpen,
@@ -548,6 +735,7 @@ export default function App() {
       }
       const list = await listTasks(config);
       setTasks(list);
+      refreshUserProfileQuietly();
       toast.success(
         arr.length === 1
           ? `已提交「${arr[0].name}」进行解析`
@@ -571,6 +759,7 @@ export default function App() {
       const created = await convertUrl(config, url, engine, conversionOptions);
       const list = await listTasks(config);
       setTasks(list);
+      refreshUserProfileQuietly();
       setSelectedId(created.task_id);
       setWorkspaceMode("read");
       setMobileTab("workspace");
@@ -594,6 +783,7 @@ export default function App() {
       });
       const list = await listTasks(config);
       setTasks(list);
+      refreshUserProfileQuietly();
       setSelectedId(created.task_id);
       setWorkspaceMode("read");
       setMobileTab("workspace");
@@ -653,6 +843,10 @@ export default function App() {
 
   // One-click export to local Obsidian / Knowledge Base vault
   const handleExportToVault = async () => {
+    if (!vaultExportEnabled) {
+      toast.info("多用户企业模式已禁用服务器本地路径写入，请使用导出 ZIP 或 Markdown");
+      return;
+    }
     if (!selectedTask || selectedTask.status !== "completed") return;
     if (!config.vaultPath.trim()) {
       toast.info("请先在设置 → Obsidian 知识库中配置本地知识库目录路径");
@@ -752,6 +946,7 @@ export default function App() {
     try {
       await deleteTask(config, taskId);
       setTasks((prev) => prev.filter((t) => t.task_id !== taskId));
+      refreshUserProfileQuietly();
       if (selectedId === taskId) {
         setSelectedId(null);
       }
@@ -766,6 +961,7 @@ export default function App() {
     try {
       const deleted = await batchDeleteTasks(config, ids);
       setTasks((prev) => prev.filter((t) => !deleted.includes(t.task_id)));
+      refreshUserProfileQuietly();
       if (selectedId && deleted.includes(selectedId)) {
         setSelectedId(null);
       }
@@ -914,10 +1110,125 @@ export default function App() {
     }
   };
 
+  const handleAuthSuccess = async (res: AuthTokenResponse) => {
+    const normalizedUrl = normalizeBaseUrl(config.baseUrl);
+    const wasBootstrap = Boolean(health?.bootstrap_admin_needed);
+    setSession({
+      baseUrl: normalizedUrl,
+      accessToken: res.access_token,
+      refreshToken: res.refresh_token,
+      user: res.user,
+    });
+    setHealth((prev) =>
+      prev ? { ...prev, bootstrap_admin_needed: false } : prev,
+    );
+    toast.success(
+      wasBootstrap
+        ? `系统管理员「${res.user.display_name}」初始化成功`
+        : `欢迎回来，${res.user.display_name}`,
+    );
+    try {
+      const [h, issued, list] = await Promise.all([
+        fetchHealth(config).catch(() => null),
+        fetchStreamTicket(config).catch(() => null),
+        listTasks(config).catch(() => [] as ConversionTask[]),
+      ]);
+      if (h) setHealth(h);
+      if (issued) setStreamTicket(issued.ticket, issued.expires_in, normalizedUrl);
+      setTasks(list);
+    } catch {
+      // reactive effects will handle recovery
+    }
+  };
+
+  const handleLogout = async () => {
+    const currentRefresh = useAuthStore.getState().refreshToken;
+    try {
+      await logoutAccount(config, currentRefresh);
+    } catch {
+      // always clear local session even if network call fails
+    }
+    clearSession(config.baseUrl);
+    setTasks([]);
+    setSearchHits(null);
+    setSelectedId(null);
+    setSelectedTask(null);
+    setDraftMarkdown("");
+    setDirty(false);
+    setAccountModalOpen(false);
+    toast.success("已安全退出登录");
+  };
+
+  const handleSwitchServerFromAuth = (next: {
+    mode: DeploymentMode;
+    baseUrl: string;
+    token?: string;
+  }) => {
+    const normalized = normalizeBaseUrl(next.baseUrl);
+    syncServerBaseUrl(normalized);
+    setAuthBootstrapping(true);
+    setConfig((prev) => ({
+      ...prev,
+      mode: next.mode,
+      baseUrl: normalized,
+      token: next.token ?? "",
+    }));
+  };
+
   const completedCount = useMemo(
     () => tasks.filter((t) => t.status === "completed").length,
     [tasks],
   );
+
+  const storageQuotaBytes = user ? Math.max(1, user.storage_quota_mb) * 1024 * 1024 : 1;
+  const userStoragePct = user
+    ? Math.min(100, Math.round((user.storage_used_bytes / storageQuotaBytes) * 100))
+    : 0;
+
+  if (authBootstrapping && !health) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3 bg-background text-foreground">
+        <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-primary to-[#5856d6] text-base font-bold text-white shadow-sm">
+          M
+        </div>
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+          <span>正在连接 MarkItDown 服务端...</span>
+        </div>
+      </div>
+    );
+  }
+
+  const shouldShowAuthScreen =
+    (isEnterpriseServer && !isAuthenticated) ||
+    (!healthOnline && config.mode === "remote" && !isAuthenticated);
+
+  if (shouldShowAuthScreen) {
+    return (
+      <>
+        <Toaster
+          position="bottom-right"
+          theme={effectiveDark ? "dark" : "light"}
+          richColors
+          closeButton
+        />
+        <AuthScreen
+          config={config}
+          health={health}
+          serverError={serverError}
+          checkingServer={authBootstrapping}
+          dark={effectiveDark}
+          onToggleTheme={toggleQuickTheme}
+          onAuthSuccess={handleAuthSuccess}
+          onChangeServer={handleSwitchServerFromAuth}
+          onRetryHealth={() => {
+            setAuthBootstrapping(true);
+            refreshServer(false);
+          }}
+        />
+      </>
+    );
+  }
 
   return (
     <TooltipProvider delayDuration={220}>
@@ -1050,29 +1361,31 @@ export default function App() {
                   </Button>
                 )}
 
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={handleExportToVault}
-                      disabled={exportingVault}
-                      className="hidden md:inline-flex h-7.5 gap-1.5"
-                    >
-                      {exportingVault ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
-                      ) : (
-                        <BookMarked className="h-3.5 w-3.5 text-primary" />
-                      )}
-                      <span>存入知识库</span>
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    {config.vaultPath
-                      ? `一键写入 ${config.vaultPath}/${config.vaultSubfolder || "MarkItDown"}`
-                      : "点击绑定 Obsidian / 本地知识库文件夹"}
-                  </TooltipContent>
-                </Tooltip>
+                {vaultExportEnabled && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={handleExportToVault}
+                        disabled={exportingVault}
+                        className="hidden md:inline-flex h-7.5 gap-1.5"
+                      >
+                        {exportingVault ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+                        ) : (
+                          <BookMarked className="h-3.5 w-3.5 text-primary" />
+                        )}
+                        <span>存入知识库</span>
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {config.vaultPath
+                        ? `一键写入 ${config.vaultPath}/${config.vaultSubfolder || "MarkItDown"}`
+                        : "点击绑定 Obsidian / 本地知识库文件夹"}
+                    </TooltipContent>
+                  </Tooltip>
+                )}
 
                 {/* Consolidated Export Dropdown */}
                 <DropdownMenu>
@@ -1084,11 +1397,15 @@ export default function App() {
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="w-60">
-                    <DropdownMenuLabel>知识库与本地导出</DropdownMenuLabel>
-                    <DropdownMenuItem onClick={handleExportToVault}>
-                      <BookMarked className="h-3.5 w-3.5 text-primary" />
-                      <span>一键存入知识库 (Obsidian)</span>
-                    </DropdownMenuItem>
+                    <DropdownMenuLabel>
+                      {vaultExportEnabled ? "知识库与本地导出" : "云端导出（推荐使用 .zip / .md）"}
+                    </DropdownMenuLabel>
+                    {vaultExportEnabled && (
+                      <DropdownMenuItem onClick={handleExportToVault}>
+                        <BookMarked className="h-3.5 w-3.5 text-primary" />
+                        <span>一键存入知识库 (Obsidian)</span>
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuItem onClick={handleExportMd}>
                       <Download className="h-3.5 w-3.5" />
                       <span>导出 Markdown (.md)</span>
@@ -1202,10 +1519,137 @@ export default function App() {
               variant="ghost"
               size="icon-sm"
               onClick={() => setSettingsOpen(true)}
-              title="服务、VLM 模型与 Obsidian 知识库设置"
+              title={
+                vaultExportEnabled
+                  ? "服务、VLM 模型与 Obsidian 知识库设置"
+                  : "服务与 AI 视觉 (VLM) 设置"
+              }
             >
               <Settings className="h-4 w-4" />
             </Button>
+
+            {/* Enterprise Multi-User Account Dropdown */}
+            {isEnterpriseServer && user && (
+              <DropdownMenu
+                onOpenChange={(open) => {
+                  if (open) refreshUserProfileQuietly();
+                }}
+              >
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    className="inline-flex h-7.5 items-center gap-1.5 rounded-full border border-border bg-card/90 pl-1 pr-2 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-accent"
+                    title={`${user.display_name} (@${user.username})`}
+                  >
+                    <span className="flex h-5.5 w-5.5 items-center justify-center rounded-full bg-gradient-to-br from-primary to-[#5856d6] text-[10px] font-bold text-white">
+                      {getUserInitials(user)}
+                    </span>
+                    <span className="hidden max-w-[96px] truncate sm:inline">
+                      {user.display_name}
+                    </span>
+                    <ChevronDown className="h-3 w-3 text-muted-foreground" />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-72 p-1.5">
+                  <div className="rounded-lg bg-muted/45 px-3 py-2.5 space-y-2.5">
+                    <div className="flex items-center gap-2.5">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-primary to-[#5856d6] text-xs font-bold text-white">
+                        {getUserInitials(user)}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-semibold text-foreground">
+                            {user.display_name}
+                          </span>
+                          <Badge
+                            variant={user.role === "admin" ? "default" : "secondary"}
+                            className="px-1.5 py-0 text-[10px]"
+                          >
+                            {user.role === "admin" ? (
+                              <>
+                                <ShieldCheck className="h-2.5 w-2.5" />
+                                管理员
+                              </>
+                            ) : (
+                              <>
+                                <User className="h-2.5 w-2.5" />
+                                成员
+                              </>
+                            )}
+                          </Badge>
+                        </div>
+                        <div className="truncate text-[11px] text-muted-foreground">
+                          @{user.username} · {user.email}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Storage Quota Progress */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[10.5px]">
+                        <span className="inline-flex items-center gap-1 text-muted-foreground">
+                          <HardDrive className="h-3 w-3 text-primary" />
+                          <span>存储配额</span>
+                        </span>
+                        <span className="font-mono text-foreground">
+                          {formatBytes(user.storage_used_bytes)} / {user.storage_quota_mb} MB
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+                        <div
+                          style={{
+                            width: `${Math.max(userStoragePct > 0 ? 3 : 0, userStoragePct)}%`,
+                          }}
+                          className={cn(
+                            "h-full rounded-full transition-all duration-300",
+                            userStoragePct >= 95
+                              ? "bg-destructive"
+                              : userStoragePct >= 80
+                                ? "bg-warning"
+                                : "bg-primary",
+                          )}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Daily Conversion Quota */}
+                    <div className="flex items-center justify-between text-[10.5px]">
+                      <span className="inline-flex items-center gap-1 text-muted-foreground">
+                        <Zap className="h-3 w-3 text-primary" />
+                        <span>今日转换额度</span>
+                      </span>
+                      <span className="font-mono text-foreground">
+                        {user.today_task_count} / {user.daily_task_limit} 次
+                      </span>
+                    </div>
+                  </div>
+
+                  <DropdownMenuSeparator />
+
+                  <DropdownMenuItem
+                    onClick={() => {
+                      refreshUserProfileQuietly();
+                      setAccountModalOpen(true);
+                    }}
+                  >
+                    <UserCog className="h-3.5 w-3.5 text-primary" />
+                    <span>账户与安全设置（改名 / 改密码）</span>
+                  </DropdownMenuItem>
+
+                  <DropdownMenuItem onClick={() => setSettingsOpen(true)}>
+                    <Settings className="h-3.5 w-3.5" />
+                    <span>服务器与 VLM 模型设置</span>
+                  </DropdownMenuItem>
+
+                  <DropdownMenuSeparator />
+
+                  <DropdownMenuItem destructive onClick={handleLogout}>
+                    <LogOut className="h-3.5 w-3.5" />
+                    <span>退出登录</span>
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
 
             {selectedTask && selectedTask.status === "completed" && (
               <>
@@ -1495,6 +1939,7 @@ export default function App() {
                   articleRef={previewArticleRef}
                   config={config}
                   taskId={selectedTask.task_id}
+                  streamTicket={activeStreamTicket}
                   onAnalyzeAsset={handleAnalyzeAsset}
                 />
               </div>
@@ -1523,6 +1968,7 @@ export default function App() {
                   typography={config.typography}
                   config={config}
                   taskId={selectedTask.task_id}
+                  streamTicket={activeStreamTicket}
                   onAnalyzeAsset={handleAnalyzeAsset}
                 />
               </Suspense>
@@ -1542,6 +1988,7 @@ export default function App() {
                     config={config}
                     taskId={selectedTask.task_id}
                     filename={selectedTask.filename}
+                    streamTicket={activeStreamTicket}
                   />
                 </div>
 
@@ -1597,6 +2044,7 @@ export default function App() {
                         articleRef={previewArticleRef}
                         config={config}
                         taskId={selectedTask.task_id}
+                        streamTicket={activeStreamTicket}
                         onAnalyzeAsset={handleAnalyzeAsset}
                       />
                     </div>
@@ -1622,6 +2070,7 @@ export default function App() {
                         typography={config.typography}
                         config={config}
                         taskId={selectedTask.task_id}
+                        streamTicket={activeStreamTicket}
                         onAnalyzeAsset={handleAnalyzeAsset}
                       />
                     </Suspense>
@@ -1672,9 +2121,11 @@ export default function App() {
               />
               <span className="font-medium">
                 {healthOnline
-                  ? config.mode === "local"
-                    ? "本机服务已连接"
-                    : `远程节点 (${config.baseUrl})`
+                  ? isEnterpriseServer
+                    ? `企业服务端 (${config.baseUrl})`
+                    : config.mode === "local"
+                      ? "本机服务已连接"
+                      : `远程节点 (${config.baseUrl})`
                   : "后端服务未连接"}
               </span>
             </button>
@@ -1733,7 +2184,12 @@ export default function App() {
         {/* ============================================================ */}
         {/* iOS / Mobile Bottom Tab Bar (with safe-area-inset-bottom)     */}
         {/* ============================================================ */}
-        <nav className="grid grid-cols-4 border-t border-border bg-toolbar/90 glass px-2 py-1 safe-bottom md:hidden">
+        <nav
+          className={cn(
+            "grid border-t border-border bg-toolbar/90 glass px-2 py-1 safe-bottom md:hidden",
+            isEnterpriseServer && user ? "grid-cols-5" : "grid-cols-4",
+          )}
+        >
           <button
             type="button"
             onClick={handleOpenConvertHub}
@@ -1778,6 +2234,20 @@ export default function App() {
             <Eye className="h-4 w-4" />
             <span>阅读器</span>
           </button>
+
+          {isEnterpriseServer && user && (
+            <button
+              type="button"
+              onClick={() => {
+                refreshUserProfileQuietly();
+                setAccountModalOpen(true);
+              }}
+              className="flex flex-col items-center justify-center gap-0.5 py-1 text-[11px] font-medium text-muted-foreground"
+            >
+              <User className="h-4 w-4" />
+              <span>账户</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -1831,10 +2301,23 @@ export default function App() {
           onExportMd={handleExportMd}
           onExportHtml={handleExportHtml}
           onExportToVault={handleExportToVault}
+          vaultExportEnabled={vaultExportEnabled}
           onToggleTheme={toggleQuickTheme}
           onOpenSettings={() => setSettingsOpen(true)}
           dark={effectiveDark}
         />
+
+        {/* Enterprise Account & Security Modal */}
+        {isEnterpriseServer && user && (
+          <AccountModal
+            open={accountModalOpen}
+            config={config}
+            user={user}
+            onUserUpdated={setUser}
+            onLogout={handleLogout}
+            onClose={() => setAccountModalOpen(false)}
+          />
+        )}
 
         {/* Settings Modal (Server + VLM + Obsidian Vault) */}
         <SettingsModal
@@ -1842,6 +2325,12 @@ export default function App() {
           config={config}
           health={health}
           onSave={(next) => {
+            const urlChanged =
+              normalizeBaseUrl(next.baseUrl) !== normalizeBaseUrl(config.baseUrl);
+            if (urlChanged) {
+              syncServerBaseUrl(next.baseUrl);
+              setAuthBootstrapping(true);
+            }
             setConfig(next);
             setEngine(next.defaultEngine);
             toast.success("设置已保存并应用");

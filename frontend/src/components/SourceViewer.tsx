@@ -19,9 +19,10 @@ interface SourceViewerProps {
   config: ServerConfig;
   taskId: string;
   filename: string;
+  streamTicket?: string | null;
 }
 
-export function SourceViewer({ config, taskId, filename }: SourceViewerProps) {
+export function SourceViewer({ config, taskId, filename, streamTicket }: SourceViewerProps) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [rawBlob, setRawBlob] = useState<Blob | null>(null);
   const [textPreview, setTextPreview] = useState<string | null>(null);
@@ -61,7 +62,7 @@ export function SourceViewer({ config, taskId, filename }: SourceViewerProps) {
     const loadAll = async () => {
       try {
         const [{ url, contentType: ct, blob }, officeRes] = await Promise.all([
-          fetchSourceBlobUrl(config, taskId),
+          fetchSourceBlobUrl(config, taskId, streamTicket),
           isOfficeRich ? fetchSourcePreview(config, taskId).catch(() => null) : Promise.resolve(null),
         ]);
 

@@ -31,6 +31,62 @@ export interface ReaderTypography {
 
 export type DeploymentMode = "local" | "remote";
 
+export type ServerDeploymentMode = "enterprise" | "local";
+
+export type AuthMode = "jwt" | "token" | "none";
+
+export type UserRole = "admin" | "member";
+
+export interface UserPublic {
+  id: string;
+  username: string;
+  email: string;
+  display_name: string;
+  role: UserRole;
+  is_active: boolean;
+  storage_quota_mb: number;
+  storage_used_bytes: number;
+  daily_task_limit: number;
+  today_task_count: number;
+  created_at: string;
+  last_login_at: string | null;
+}
+
+export interface AuthTokenResponse {
+  access_token: string;
+  refresh_token: string;
+  token_type: string;
+  expires_in: number;
+  user: UserPublic;
+}
+
+export interface StreamTicketResponse {
+  ticket: string;
+  expires_in: number;
+}
+
+export interface RegisterPayload {
+  username: string;
+  email: string;
+  password: string;
+  display_name?: string;
+}
+
+export interface LoginPayload {
+  identifier: string;
+  password: string;
+}
+
+export interface ChangePasswordPayload {
+  current_password: string;
+  new_password: string;
+}
+
+export interface TaskListResponse {
+  tasks: ConversionTask[];
+  total: number;
+}
+
 export interface ServerProfile {
   id: string;
   name: string;
@@ -76,11 +132,15 @@ export interface ServerConfig extends VlmConfig, VaultConfig {
 export interface HealthResponse {
   status: string;
   version?: string;
+  deployment_mode?: ServerDeploymentMode;
+  auth_mode?: AuthMode;
+  auth_required: boolean;
+  allow_registration?: boolean;
+  bootstrap_admin_needed?: boolean;
   engines: {
     markitdown: boolean;
     docling: boolean;
   };
-  auth_required: boolean;
   max_upload_mb?: number;
   allowed_extensions?: string[];
   vlm_configured?: boolean;
@@ -89,6 +149,7 @@ export interface HealthResponse {
 
 export interface ConversionTask {
   task_id: string;
+  owner_id?: string;
   filename: string;
   file_size?: number;
   engine_requested: EngineChoice;

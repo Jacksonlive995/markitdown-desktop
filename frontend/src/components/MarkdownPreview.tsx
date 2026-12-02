@@ -18,6 +18,7 @@ interface MarkdownPreviewProps {
   className?: string;
   config?: ServerConfig;
   taskId?: string;
+  streamTicket?: string | null;
   onAnalyzeAsset?: (assetFilename: string) => Promise<void>;
 }
 
@@ -152,6 +153,7 @@ export function MarkdownPreview({
   className,
   config,
   taskId,
+  streamTicket,
   onAnalyzeAsset,
 }: MarkdownPreviewProps) {
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
@@ -182,7 +184,9 @@ export function MarkdownPreview({
         const rawSrc = src || "";
         const isTaskAsset = /^assets\/[^/]+$/i.test(rawSrc);
         const resolvedSrc =
-          isTaskAsset && config && taskId ? getAssetUrl(config, taskId, rawSrc) : rawSrc;
+          isTaskAsset && config && taskId
+            ? getAssetUrl(config, taskId, rawSrc, streamTicket)
+            : rawSrc;
         const assetFile = isTaskAsset ? rawSrc.replace(/^assets\//i, "") : null;
         const isBusy = assetFile !== null && analyzingAsset === assetFile;
 
@@ -235,7 +239,7 @@ export function MarkdownPreview({
         );
       },
     }),
-    [config, taskId, onAnalyzeAsset, analyzingAsset],
+    [config, taskId, streamTicket, onAnalyzeAsset, analyzingAsset],
   );
 
   return (
