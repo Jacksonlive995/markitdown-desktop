@@ -19,6 +19,7 @@ interface MarkdownPreviewProps {
   config?: ServerConfig;
   taskId?: string;
   streamTicket?: string | null;
+  resolveAssetUrl?: (assetFilename: string) => string;
   onAnalyzeAsset?: (assetFilename: string) => Promise<void>;
 }
 
@@ -154,6 +155,7 @@ export function MarkdownPreview({
   config,
   taskId,
   streamTicket,
+  resolveAssetUrl,
   onAnalyzeAsset,
 }: MarkdownPreviewProps) {
   const [lightbox, setLightbox] = useState<{ src: string; assetFile?: string | null; alt: string } | null>(null);
@@ -182,12 +184,15 @@ export function MarkdownPreview({
       ),
       img: ({ src, alt, ...props }: React.ImgHTMLAttributes<HTMLImageElement>) => {
         const rawSrc = src || "";
-        const isTaskAsset = /^assets\/[^/]+$/i.test(rawSrc);
-        const resolvedSrc =
-          isTaskAsset && config && taskId
-            ? getAssetUrl(config, taskId, rawSrc, streamTicket)
-            : rawSrc;
-        const assetFile = isTaskAsset ? rawSrc.replace(/^assets\//i, "") : null;
+        const isTaskAsset = /^(?:\.\/)?assets\/[^/]+$/i.test(rawSrc);
+        const assetFile = isTaskAsset ? rawSrc.replace(/^(?:\.\/)?assets\//i, "") : null;
+        const resolvedSrc = assetFile
+          ? resolveAssetUrl
+            ? resolveAssetUrl(assetFile)
+            : config && taskId
+              ? getAssetUrl(config, taskId, assetFile, streamTicket)
+              : rawSrc
+          : rawSrc;
         const isBusy = assetFile !== null && analyzingAsset === assetFile;
 
         return (
@@ -239,7 +244,7 @@ export function MarkdownPreview({
         );
       },
     }),
-    [config, taskId, streamTicket, onAnalyzeAsset, analyzingAsset],
+    [config, taskId, streamTicket, resolveAssetUrl, onAnalyzeAsset, analyzingAsset],
   );
 
   return (
@@ -288,8 +293,12 @@ export function MarkdownPreview({
             <div className="flex max-h-[78vh] items-center justify-center overflow-auto rounded-xl bg-muted/30 p-3">
               <img
                 src={
-                  lightbox.assetFile && config && taskId
-                    ? getAssetUrl(config, taskId, lightbox.assetFile, streamTicket)
+                  lightbox.assetFile
+                    ? resolveAssetUrl
+                      ? resolveAssetUrl(lightbox.assetFile)
+                      : config && taskId
+                        ? getAssetUrl(config, taskId, lightbox.assetFile, streamTicket)
+                        : lightbox.src
                     : lightbox.src
                 }
                 alt={lightbox.alt}

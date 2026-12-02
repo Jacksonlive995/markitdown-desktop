@@ -239,3 +239,163 @@ export type CleanupAction =
   | "cjk_spacing"
   | "format_tables"
   | "strip_artifacts";
+
+// ====================================================================
+// Phase 2: API Keys, Public Sharing & Admin Console
+// ====================================================================
+
+export interface ApiKeyPublic {
+  id: string;
+  name: string;
+  key_prefix: string;
+  last_used_at: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface CreateApiKeyPayload {
+  name: string;
+  expires_in_days?: number | null;
+}
+
+export interface CreateApiKeyResponse {
+  api_key: ApiKeyPublic;
+  secret: string;
+}
+
+export interface ShareLinkPublic {
+  id: string;
+  task_id: string;
+  token: string;
+  title: string;
+  filename: string;
+  allow_download: boolean;
+  expires_at: string | null;
+  revoked_at: string | null;
+  view_count: number;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface CreateSharePayload {
+  title?: string;
+  expires_in_hours?: number | null;
+  allow_download?: boolean;
+}
+
+export interface PublicShareInfo {
+  id: string;
+  title: string;
+  filename: string;
+  engine_used: string | null;
+  allow_download: boolean;
+  view_count: number;
+  created_at: string;
+  expires_at: string | null;
+  owner_display_name: string;
+  assets: string[];
+}
+
+export interface PublicShareResponse {
+  share: PublicShareInfo;
+  markdown: string;
+}
+
+export interface AdminOverview {
+  users: {
+    total: number;
+    active: number;
+    admins: number;
+  };
+  tasks: {
+    total: number;
+    completed: number;
+    failed: number;
+    active: number;
+    today: number;
+  };
+  storage: {
+    used_bytes: number;
+    quota_bytes: number;
+  };
+  shares: {
+    active: number;
+  };
+  api_keys: {
+    active: number;
+  };
+  system: {
+    version: string;
+    deployment_mode: string;
+    engines: {
+      markitdown: boolean;
+      docling: boolean;
+    };
+  };
+}
+
+export interface AdminUserListResponse {
+  users: UserPublic[];
+  total: number;
+}
+
+export interface AdminCreateUserPayload {
+  username: string;
+  email: string;
+  password: string;
+  display_name?: string;
+  role?: UserRole;
+  storage_quota_mb?: number;
+  daily_task_limit?: number;
+}
+
+export interface AdminUpdateUserPayload {
+  display_name?: string;
+  role?: UserRole;
+  is_active?: boolean;
+  storage_quota_mb?: number;
+  daily_task_limit?: number;
+}
+
+export interface AdminSettings {
+  allow_registration: boolean;
+  default_user_storage_quota_mb: number;
+  default_user_daily_task_limit: number;
+  vlm_enabled: boolean;
+  vlm_base_url: string;
+  vlm_model: string;
+  vlm_prompt: string;
+  vlm_api_key_configured: boolean;
+  vlm_api_key_hint: string;
+}
+
+export interface AdminSettingsUpdatePayload {
+  allow_registration?: boolean;
+  default_user_storage_quota_mb?: number;
+  default_user_daily_task_limit?: number;
+  vlm_enabled?: boolean;
+  vlm_base_url?: string;
+  vlm_model?: string;
+  vlm_prompt?: string;
+  vlm_api_key?: string;
+}
+
+export interface AuditLogItem {
+  id: string;
+  user_id: string | null;
+  username: string | null;
+  action: string;
+  resource_type: string | null;
+  resource_id: string | null;
+  ip_address: string | null;
+  status_code: number;
+  detail: string | null;
+  created_at: string;
+}
+
+export interface AuditLogListResponse {
+  logs: AuditLogItem[];
+  total: number;
+}
