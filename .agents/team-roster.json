@@ -1,0 +1,63 @@
+{
+  "project": "markitdown-desktop",
+  "mode": "t3-team-mode",
+  "updatedAt": "2026-12-03",
+  "members": [
+    {
+      "role": "coordinator",
+      "title": "总控架构师",
+      "providerInstanceId": "antigravity",
+      "model": "gemini-4-neon",
+      "status": "active",
+      "ownership": [
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".agents/",
+        "docs/",
+        "contracts/",
+        ".gitignore",
+        "README.md",
+        "frontend/src-tauri/"
+      ]
+    },
+    {
+      "role": "backend",
+      "title": "后端/数据库/安全工程师",
+      "providerInstanceId": "codex",
+      "model": "agentrouter/gpt-6.2-sol",
+      "status": "active",
+      "ownership": [
+        "backend/app/",
+        "backend/.env.example",
+        "backend/requirements.txt",
+        "backend/Dockerfile"
+      ]
+    },
+    {
+      "role": "frontend",
+      "title": "前端多用户 UI/交互工程师",
+      "providerInstanceId": "claudeAgent",
+      "model": "claude-opus-5-5",
+      "fallbackModel": "claude-sonnet-5-5",
+      "status": "active",
+      "ownership": [
+        "frontend/src/",
+        "frontend/index.html",
+        "frontend/vite.config.ts",
+        "frontend/package.json"
+      ]
+    },
+    {
+      "role": "qa",
+      "title": "质量保障与安全验证工程师",
+      "providerInstanceId": "pi",
+      "model": "magpie/agentrouter/gpt-6.2-sol",
+      "fallbackModel": "magpie/agentrouter/deepseek-v4.1-flash",
+      "status": "active",
+      "ownership": [
+        "backend/tests/",
+        "scripts/"
+      ]
+    }
+  ]
+}

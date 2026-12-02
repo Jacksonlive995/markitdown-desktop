@@ -11,5 +11,11 @@ frontend/dist/
 frontend/src-tauri/target/
 frontend/src-tauri/gen/
 
-# Env
+# Env & local state
 .env
+.env.local
+.env.production
+*.db
+*.db-wal
+*.db-shm
+.jwt_secret
