@@ -12,8 +12,11 @@ import uuid
 import zipfile
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
+from fastapi import Depends, Request
+
+from app.auth import get_settings
 from app.converter import (
     ConversionOptions,
     EngineChoice,
@@ -162,7 +165,7 @@ class TaskManager:
             extract_images=bool(raw.get("extract_images", True)),
             use_vlm=bool(raw.get("use_vlm", False)),
             frontmatter=bool(raw.get("frontmatter", False)),
-            vlm=VlmConfig.from_dict_or_env(settings=settings),
+            vlm=VlmConfig.from_dict_or_env(settings=settings, db=self.db if settings is not None else None),
         )
 
     def _result_path(self, task_id: str) -> Path:
@@ -563,6 +566,17 @@ class TaskManager:
         stem = Path(meta["filename"]).stem or task_id
         return result_path, f"{stem}.md"
 
+    def read_result(self, task_id: str, *, owner_id: str) -> tuple[str, str] | None:
+        with self._lock:
+            found = self.get_result_file(task_id, owner_id=owner_id)
+            if found is None:
+                return None
+            path, download_name = found
+            try:
+                return path.read_text(encoding="utf-8"), download_name
+            except FileNotFoundError:
+                return None
+
     def get_source_file(self, task_id: str, *, owner_id: str | None = None) -> tuple[Path, str] | None:
         meta = self.db.get_task(task_id, owner_id)
         if not meta:
@@ -754,3 +768,10 @@ class TaskManager:
                 self._remove_task_dir(task_id)
             self._emit_event("task_deleted", {"task_id": task_id, "owner_id": meta["owner_id"]}, meta["owner_id"])
         return True
+
+
+def get_task_manager(request: Request) -> TaskManager:
+    return request.app.state.get_runtime(get_settings(request))
+
+
+Tasks = Annotated[TaskManager, Depends(get_task_manager)]
