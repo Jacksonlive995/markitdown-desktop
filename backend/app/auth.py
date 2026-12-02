@@ -12,7 +12,7 @@ import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from app.config import Settings
+from app.config import Settings, get_settings
 from app.db import LOCAL_USER_ID, Database, now_iso
 from app.security import client_ip
 
@@ -23,12 +23,6 @@ INVALID_CREDENTIALS = "用户名或密码错误"
 INTERACTIVE_ONLY = "此操作仅允许交互式登录会话，不支持 API Key"
 API_KEY_PREFIX = "mkd_live_"
 DUMMY_PASSWORD_HASH = f"scrypt${secrets.token_hex(16)}${secrets.token_hex(32)}"
-
-
-def get_settings(request: Request) -> Settings:
-    if not hasattr(request.state, "settings"):
-        request.state.settings = request.app.state.settings or Settings()
-    return request.state.settings
 
 
 def get_database(request: Request) -> Database:

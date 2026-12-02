@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from starlette.requests import Request
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
@@ -31,6 +32,10 @@ class Settings(BaseSettings):
     rate_limit_enabled: bool = True
     rate_limit_auth_per_min: int = Field(default=20, gt=0)
     rate_limit_convert_per_min: int = Field(default=30, gt=0)
+    trusted_proxies: str = ""
+    serve_static_dir: str = ""
+    log_format: Literal["text", "json"] = "text"
+    log_level: str = "INFO"
     cors_origins: str = (
         "http://localhost:5173,http://127.0.0.1:5173,"
         "http://localhost:1420,http://127.0.0.1:1420,"
@@ -94,3 +99,10 @@ class Settings(BaseSettings):
         if len(key) < 32:
             raise ValueError("Persisted JWT signing key must contain at least 32 bytes")
         return key
+
+
+def get_settings(request: Request) -> Settings:
+    if not hasattr(request.state, "settings"):
+        app_state = getattr(request.scope.get("app"), "state", None)
+        request.state.settings = getattr(app_state, "settings", None) or Settings()
+    return request.state.settings

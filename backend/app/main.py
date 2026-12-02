@@ -6,10 +6,15 @@ import logging
 import mimetypes
 import queue
 import re
+import secrets
+import shutil
+import sqlite3
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
+from contextvars import ContextVar
+from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Annotated, NoReturn
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -20,13 +25,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import UploadFile
+from starlette.datastructures import Headers, MutableHeaders, UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
+from starlette.routing import get_route_path
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.admin import router as admin_router
-from app.auth import CurrentUser, StreamUser, bootstrap_admin, current_user, get_settings, registration_settings
+from app.auth import CurrentUser, StreamUser, bootstrap_admin, current_user, registration_settings
 from app.auth import router as auth_router
-from app.config import Settings
+from app.config import Settings, get_settings
 from app.converter import ConversionOptions, EngineChoice, OcrModeChoice, check_engines
 from app.db import LOCAL_USER_ID, Database
 from app.security import (
@@ -42,6 +49,8 @@ from app.vlm import (
 
 APP_VERSION = "4.0.0"
 router = APIRouter()
+REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}")
+request_id_context: ContextVar[str | None] = ContextVar("request_id", default=None)
 
 ALLOWED_EXTENSIONS = {
     ".pdf",
@@ -248,6 +257,35 @@ def health(request: Request, manager: Tasks) -> dict:
         "vlm_configured": vlm_configured,
         "features": features,
     }
+
+
+@router.get("/api/health/live")
+async def health_live() -> dict:
+    return {"status": "alive", "version": APP_VERSION}
+
+
+@router.get("/api/health/ready")
+def health_ready(request: Request) -> JSONResponse:
+    settings = get_settings(request)
+    checks = {"database": "ok", "storage": "ok"}
+    try:
+        # Read the schema so SQLite checks the existing file without creating one.
+        with closing(sqlite3.connect(f"{settings.db_path.as_uri()}?mode=ro", uri=True)) as conn:
+            conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+    except (sqlite3.Error, ValueError) as exc:
+        checks["database"] = str(exc)
+    except (OSError, RuntimeError):
+        checks["database"] = "Unable to resolve database path"
+    try:
+        with NamedTemporaryFile(dir=settings.data_dir, prefix=".ready-"):
+            pass
+    except OSError as exc:
+        checks["storage"] = exc.strerror or type(exc).__name__
+    ready = all(result == "ok" for result in checks.values())
+    return JSONResponse(
+        {"status": "ready" if ready else "not_ready", "version": APP_VERSION, "checks": checks},
+        status_code=200 if ready else 503,
+    )
 
 
 @router.post("/api/vlm/test")
@@ -698,7 +736,123 @@ def delete_task(task_id: str, request: Request, user: CurrentUser, manager: Task
     return {"deleted": task_id}
 
 
+class RequestIdMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        supplied = Headers(scope=scope).get("x-request-id", "")
+        request_id = supplied if REQUEST_ID_PATTERN.fullmatch(supplied) else secrets.token_hex(16)
+        token = request_id_context.set(request_id)
+
+        async def send_with_request_id(message):
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["X-Request-ID"] = request_id
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        finally:
+            request_id_context.reset(token)
+
+
+class RequestIdFastAPI(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        # Trace error responses sent by Starlette's outer server error handler too.
+        return RequestIdMiddleware(super().build_middleware_stack())
+
+
+class JsonLogFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        message = record.getMessage()
+        if record.exc_info:
+            message += "\n" + self.formatException(record.exc_info)
+        return json.dumps({
+            "ts": datetime.fromtimestamp(record.created, UTC).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": message,
+            "request_id": request_id_context.get(),
+        }, ensure_ascii=False)
+
+
+def _configure_logging(settings: Settings) -> None:
+    formatter = (JsonLogFormatter() if settings.log_format == "json"
+                 else logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    level = settings.log_level.strip().upper()
+    logging.basicConfig()
+    for name in ("", "uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi"):
+        logger = logging.getLogger(name)
+        logger.setLevel(level)
+        for handler in logger.handlers:
+            handler.setFormatter(formatter)
+    logging.getLogger("uvicorn.access").addFilter(credential_query_filter)
+
+
+def _cleanup_staging(data_dir: Path) -> None:
+    try:
+        entries = list(data_dir.resolve().iterdir())
+    except (OSError, RuntimeError):
+        return
+    for entry in entries:
+        if entry.name.startswith((".upload-", ".download-")):
+            try:
+                if entry.resolve() == entry and entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+            except (OSError, RuntimeError):
+                pass
+
+
+def _spa_file(root: Path, route_path: str) -> Path | None:
+    try:
+        requested = (root / route_path.lstrip("/")).resolve()
+        if not requested.is_relative_to(root):
+            return None
+        if requested.is_file():
+            return requested
+        index = (root / "index.html").resolve()
+        if index.is_relative_to(root) and index.is_file():
+            return index
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def _mount_spa(application: FastAPI, directory: str) -> None:
+    if not directory:
+        return
+    try:
+        root = Path(directory).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return
+    if _spa_file(root, "index.html") is None:
+        return
+
+    not_found = application.router.default
+
+    async def serve_spa(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["method"] == "GET":
+            path = get_route_path(scope)
+            if path not in {"/api", "/docs", "/redoc", "/openapi.json"} and not path.startswith("/api/"):
+                file = await run_in_threadpool(_spa_file, root, path)
+                if file is not None:
+                    await FileResponse(file)(scope, receive, send)
+                    return
+        await not_found(scope, receive, send)
+
+    # Use the router fallback so existing routes, redirects and method errors keep priority.
+    application.router.default = serve_spa
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
+    initial_config = settings or Settings()
+    # Uvicorn installs its CLI handlers before importing the application.
+    if logging.getLogger("uvicorn").handlers:
+        _configure_logging(initial_config)
     runtimes: dict[tuple[Path, Path], TaskManager] = {}
     runtime_lock = threading.Lock()
 
@@ -719,9 +873,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         config = settings or Settings()
+        _configure_logging(config)
         config.signing_key()
+        await run_in_threadpool(_cleanup_staging, config.data_dir)
         await run_in_threadpool(get_runtime, config)
-        logging.getLogger("uvicorn.access").addFilter(credential_query_filter)
         try:
             yield
         finally:
@@ -731,11 +886,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for manager in managers:
                 await run_in_threadpool(manager.close)
 
-    application = FastAPI(title="MarkItDown Multi-Platform Converter API", version=APP_VERSION, lifespan=lifespan)
+    application = RequestIdFastAPI(title="MarkItDown Multi-Platform Converter API", version=APP_VERSION, lifespan=lifespan)
     application.state.settings = settings
     application.state.get_runtime = get_runtime
     application.state.limiter = SlidingWindowLimiter()
-    origins = [origin.strip() for origin in (settings or Settings()).cors_origins.split(",") if origin.strip()]
+    origins = [origin.strip() for origin in initial_config.cors_origins.split(",") if origin.strip()]
     application.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=False,
                                allow_methods=["*"], allow_headers=["*"])
     application.add_middleware(SecurityHeadersMiddleware)
@@ -767,6 +922,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(admin_router)
     application.include_router(shares_router)
     application.include_router(router)
+    _mount_spa(application, initial_config.serve_static_dir)
     return application
 
 
