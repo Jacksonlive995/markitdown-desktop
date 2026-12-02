@@ -1,14 +1,27 @@
 import { useAuthStore } from "./stores/auth-store";
 import type {
+  AdminCreateUserPayload,
+  AdminOverview,
+  AdminSettings,
+  AdminSettingsUpdatePayload,
+  AdminUpdateUserPayload,
+  AdminUserListResponse,
+  ApiKeyPublic,
+  AuditLogListResponse,
   AuthTokenResponse,
   ChangePasswordPayload,
   ConversionOptions,
   ConversionTask,
+  CreateApiKeyPayload,
+  CreateApiKeyResponse,
+  CreateSharePayload,
   EngineChoice,
   HealthResponse,
   LoginPayload,
+  PublicShareResponse,
   RegisterPayload,
   ServerConfig,
+  ShareLinkPublic,
   SourcePreviewResponse,
   StreamTicketResponse,
   TaskEventMessage,
@@ -771,7 +784,7 @@ export async function analyzeTaskAsset(
     {
       method: "POST",
       body: JSON.stringify({
-        vlm_config: buildVlmPayload({ ...config, vlmEnabled: true }),
+        vlm_config: config.vlmEnabled ? buildVlmPayload({ ...config, vlmEnabled: true }) : null,
         prompt: prompt || null,
       }),
     },
@@ -1053,4 +1066,339 @@ export async function fetchSourceBlobUrl(
     contentType: res.headers.get("content-type") || blob.type || "application/octet-stream",
     blob,
   };
+}
+
+// ====================================================================
+// Phase 2: Personal API Keys (/api/auth/api-keys)
+// ====================================================================
+
+export async function listApiKeys(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+): Promise<ApiKeyPublic[]> {
+  const res = await authorizedFetch(config, "/api/auth/api-keys");
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  const data = (await res.json()) as { api_keys?: ApiKeyPublic[] };
+  return data.api_keys ?? [];
+}
+
+export async function createApiKey(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+  payload: CreateApiKeyPayload,
+): Promise<CreateApiKeyResponse> {
+  const body: Record<string, unknown> = {
+    name: payload.name.trim(),
+    expires_in_days: payload.expires_in_days ?? null,
+  };
+  const res = await authorizedFetch(
+    config,
+    "/api/auth/api-keys",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+    { "Content-Type": "application/json" },
+  );
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  return res.json();
+}
+
+export async function revokeApiKey(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+  keyId: string,
+): Promise<{ revoked: string }> {
+  const res = await authorizedFetch(config, `/api/auth/api-keys/${encodeURIComponent(keyId)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  return res.json();
+}
+
+// ====================================================================
+// Phase 2: Read-Only External Share Links (/api/tasks/*/shares, /api/shares/*)
+// ====================================================================
+
+export function buildShareUrl(token: string): string {
+  return `${window.location.origin}/#/s/${encodeURIComponent(token)}`;
+}
+
+export async function createTaskShare(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+  taskId: string,
+  payload: CreateSharePayload = {},
+): Promise<ShareLinkPublic> {
+  const body: Record<string, unknown> = {
+    allow_download: payload.allow_download ?? true,
+    expires_in_hours: payload.expires_in_hours ?? null,
+  };
+  if (payload.title && payload.title.trim()) {
+    body.title = payload.title.trim();
+  }
+  const res = await authorizedFetch(
+    config,
+    `/api/tasks/${encodeURIComponent(taskId)}/shares`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+    { "Content-Type": "application/json" },
+  );
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  const data = (await res.json()) as { share: ShareLinkPublic };
+  return data.share;
+}
+
+export async function listTaskShares(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+  taskId: string,
+): Promise<ShareLinkPublic[]> {
+  const res = await authorizedFetch(config, `/api/tasks/${encodeURIComponent(taskId)}/shares`);
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  const data = (await res.json()) as { shares?: ShareLinkPublic[] };
+  return data.shares ?? [];
+}
+
+export async function listMyShares(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+): Promise<ShareLinkPublic[]> {
+  const res = await authorizedFetch(config, "/api/shares");
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  const data = (await res.json()) as { shares?: ShareLinkPublic[] };
+  return data.shares ?? [];
+}
+
+export async function revokeShare(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+  shareId: string,
+): Promise<{ revoked: string }> {
+  const res = await authorizedFetch(config, `/api/shares/${encodeURIComponent(shareId)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  return res.json();
+}
+
+export async function fetchPublicShare(
+  config: Pick<ServerConfig, "baseUrl">,
+  token: string,
+): Promise<PublicShareResponse> {
+  const res = await fetch(
+    `${normalizeBaseUrl(config.baseUrl)}/api/shares/${encodeURIComponent(token)}`,
+  );
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  return res.json();
+}
+
+export function getPublicShareAssetUrl(
+  config: Pick<ServerConfig, "baseUrl">,
+  token: string,
+  assetFilename: string,
+): string {
+  const cleanName = assetFilename.replace(/^assets\//i, "");
+  return `${normalizeBaseUrl(config.baseUrl)}/api/shares/${encodeURIComponent(token)}/assets/${encodeURIComponent(cleanName)}`;
+}
+
+export function getPublicShareDownloadUrl(
+  config: Pick<ServerConfig, "baseUrl">,
+  token: string,
+): string {
+  return `${normalizeBaseUrl(config.baseUrl)}/api/shares/${encodeURIComponent(token)}/download`;
+}
+
+// ====================================================================
+// Phase 2: Enterprise Admin Console APIs (/api/admin/*)
+// ====================================================================
+
+export async function fetchAdminOverview(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+): Promise<AdminOverview> {
+  const res = await authorizedFetch(config, "/api/admin/overview");
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  return res.json();
+}
+
+export async function listAdminUsers(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+  params: {
+    q?: string;
+    role?: string;
+    is_active?: boolean;
+    limit?: number;
+    offset?: number;
+  } = {},
+): Promise<AdminUserListResponse> {
+  const search = new URLSearchParams();
+  if (params.q && params.q.trim()) search.set("q", params.q.trim());
+  if (params.role && params.role.trim()) search.set("role", params.role.trim());
+  if (typeof params.is_active === "boolean") search.set("is_active", String(params.is_active));
+  if (typeof params.limit === "number") search.set("limit", String(params.limit));
+  if (typeof params.offset === "number") search.set("offset", String(params.offset));
+  const qs = search.toString() ? `?${search.toString()}` : "";
+  const res = await authorizedFetch(config, `/api/admin/users${qs}`);
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  const data = (await res.json()) as Partial<AdminUserListResponse>;
+  const users = data.users ?? [];
+  return {
+    users,
+    total: typeof data.total === "number" ? data.total : users.length,
+  };
+}
+
+export async function createAdminUser(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+  payload: AdminCreateUserPayload,
+): Promise<UserPublic> {
+  const body: Record<string, unknown> = {
+    username: payload.username.trim(),
+    email: payload.email.trim(),
+    password: payload.password,
+    role: payload.role ?? "member",
+  };
+  if (payload.display_name?.trim()) {
+    body.display_name = payload.display_name.trim();
+  }
+  if (typeof payload.storage_quota_mb === "number") {
+    body.storage_quota_mb = payload.storage_quota_mb;
+  }
+  if (typeof payload.daily_task_limit === "number") {
+    body.daily_task_limit = payload.daily_task_limit;
+  }
+  const res = await authorizedFetch(
+    config,
+    "/api/admin/users",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+    { "Content-Type": "application/json" },
+  );
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  const data = (await res.json()) as { user: UserPublic };
+  return data.user;
+}
+
+export async function updateAdminUser(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+  userId: string,
+  payload: AdminUpdateUserPayload,
+): Promise<UserPublic> {
+  const body: Record<string, unknown> = {};
+  if (payload.display_name !== undefined) body.display_name = payload.display_name.trim();
+  if (payload.role !== undefined) body.role = payload.role;
+  if (payload.is_active !== undefined) body.is_active = payload.is_active;
+  if (payload.storage_quota_mb !== undefined) body.storage_quota_mb = payload.storage_quota_mb;
+  if (payload.daily_task_limit !== undefined) body.daily_task_limit = payload.daily_task_limit;
+  const res = await authorizedFetch(
+    config,
+    `/api/admin/users/${encodeURIComponent(userId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    },
+    { "Content-Type": "application/json" },
+  );
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  const data = (await res.json()) as { user: UserPublic };
+  return data.user;
+}
+
+export async function resetAdminUserPassword(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+  userId: string,
+  newPassword: string,
+): Promise<{ ok: boolean }> {
+  const res = await authorizedFetch(
+    config,
+    `/api/admin/users/${encodeURIComponent(userId)}/reset-password`,
+    {
+      method: "POST",
+      body: JSON.stringify({ new_password: newPassword }),
+    },
+    { "Content-Type": "application/json" },
+  );
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  return res.json();
+}
+
+export async function listAdminAuditLogs(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+  params: {
+    action?: string;
+    user_id?: string;
+    limit?: number;
+    offset?: number;
+  } = {},
+): Promise<AuditLogListResponse> {
+  const search = new URLSearchParams();
+  if (params.action && params.action.trim()) search.set("action", params.action.trim());
+  if (params.user_id && params.user_id.trim()) search.set("user_id", params.user_id.trim());
+  if (typeof params.limit === "number") search.set("limit", String(params.limit));
+  if (typeof params.offset === "number") search.set("offset", String(params.offset));
+  const qs = search.toString() ? `?${search.toString()}` : "";
+  const res = await authorizedFetch(config, `/api/admin/audit-logs${qs}`);
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  const data = (await res.json()) as Partial<AuditLogListResponse>;
+  const logs = data.logs ?? [];
+  return {
+    logs,
+    total: typeof data.total === "number" ? data.total : logs.length,
+  };
+}
+
+export async function fetchAdminSettings(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+): Promise<AdminSettings> {
+  const res = await authorizedFetch(config, "/api/admin/settings");
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  const data = (await res.json()) as { settings: AdminSettings };
+  return data.settings;
+}
+
+export async function updateAdminSettings(
+  config: Pick<ServerConfig, "baseUrl" | "token">,
+  payload: AdminSettingsUpdatePayload,
+): Promise<AdminSettings> {
+  const res = await authorizedFetch(
+    config,
+    "/api/admin/settings",
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    },
+    { "Content-Type": "application/json" },
+  );
+  if (!res.ok) {
+    throw new Error(await extractErrorDetail(res));
+  }
+  const data = (await res.json()) as { settings: AdminSettings };
+  return data.settings;
 }

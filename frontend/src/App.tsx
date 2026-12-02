@@ -16,6 +16,7 @@ import {
   FileText,
   FolderOpen,
   HardDrive,
+  KeyRound,
   Layers,
   Loader2,
   LogOut,
@@ -69,14 +70,17 @@ import {
   updateTaskMeta,
   uploadFile,
 } from "./api";
-import { AccountModal, getUserInitials } from "./components/AccountModal";
+import { AccountModal, getUserInitials, type AccountModalTab } from "./components/AccountModal";
+import { AdminConsoleModal } from "./components/AdminConsoleModal";
 import { AuthScreen } from "./components/AuthScreen";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConvertHub } from "./components/ConvertHub";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { getFileTypeVisual, LibrarySidebar } from "./components/LibrarySidebar";
 import { MarkdownPreview } from "./components/MarkdownPreview";
+import { PublicShareView } from "./components/PublicShareView";
 import { SettingsModal } from "./components/SettingsModal";
+import { ShareModal } from "./components/ShareModal";
 import { SourceViewer } from "./components/SourceViewer";
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
@@ -140,7 +144,49 @@ async function tryAutoStartLocalBackend(): Promise<boolean> {
   }
 }
 
+function parsePublicShareToken(): string | null {
+  const pathMatch = /^\/s\/([A-Za-z0-9_-]+)$/.exec(window.location.pathname);
+  if (pathMatch) return pathMatch[1];
+  const hashMatch = /^#\/s\/([A-Za-z0-9_-]+)$/.exec(window.location.hash);
+  if (hashMatch) return hashMatch[1];
+  return null;
+}
+
 export default function App() {
+  const [publicShareToken, setPublicShareToken] = useState<string | null>(() =>
+    parsePublicShareToken(),
+  );
+
+  useEffect(() => {
+    const syncShareRoute = () => setPublicShareToken(parsePublicShareToken());
+    window.addEventListener("hashchange", syncShareRoute);
+    window.addEventListener("popstate", syncShareRoute);
+    return () => {
+      window.removeEventListener("hashchange", syncShareRoute);
+      window.removeEventListener("popstate", syncShareRoute);
+    };
+  }, []);
+
+  if (publicShareToken) {
+    return (
+      <PublicShareView
+        token={publicShareToken}
+        onBackToApp={() => {
+          if (/^\/s\//.test(window.location.pathname)) {
+            window.history.pushState(null, "", "/");
+          } else {
+            window.location.hash = "";
+          }
+          setPublicShareToken(null);
+        }}
+      />
+    );
+  }
+
+  return <WorkspaceApp />;
+}
+
+function WorkspaceApp() {
   const {
     config,
     setConfig,
@@ -203,6 +249,9 @@ export default function App() {
   const [authBootstrapping, setAuthBootstrapping] = useState<boolean>(true);
   const [serverError, setServerError] = useState<string | null>(null);
   const [accountModalOpen, setAccountModalOpen] = useState<boolean>(false);
+  const [accountModalTab, setAccountModalTab] = useState<AccountModalTab>("profile");
+  const [shareModalOpen, setShareModalOpen] = useState<boolean>(false);
+  const [adminConsoleOpen, setAdminConsoleOpen] = useState<boolean>(false);
 
   const [tasks, setTasks] = useState<ConversionTask[]>([]);
   const [searchHits, setSearchHits] = useState<ConversionTask[] | null>(null);
@@ -388,6 +437,8 @@ export default function App() {
       setDraftMarkdown("");
       setDirty(false);
       setAccountModalOpen(false);
+      setShareModalOpen(false);
+      setAdminConsoleOpen(false);
       setCommandOpen(false);
     }
   }, [isEnterpriseServer, accessToken, setCommandOpen]);
@@ -845,7 +896,11 @@ export default function App() {
   // Single-asset AI Vision (VLM) analysis handler
   const handleAnalyzeAsset = async (assetFilename: string) => {
     if (!selectedTask) return;
-    if (!config.vlmEnabled || !config.vlmBaseUrl.trim() || !config.vlmModel.trim()) {
+    const hasLocalVlm = Boolean(
+      config.vlmEnabled && config.vlmBaseUrl.trim() && config.vlmModel.trim(),
+    );
+    const hasServerVlm = Boolean(health?.vlm_configured);
+    if (!hasLocalVlm && !hasServerVlm) {
       toast.info("请先在设置 → AI 视觉 (VLM) 中配置 OpenAI 兼容模型地址与模型名称");
       setSettingsOpen(true);
       return;
@@ -1180,6 +1235,8 @@ export default function App() {
     clearSession(config.baseUrl);
     resetWorkspaceState();
     setAccountModalOpen(false);
+    setShareModalOpen(false);
+    setAdminConsoleOpen(false);
     toast.success("已安全退出登录");
   };
 
@@ -1411,6 +1468,23 @@ export default function App() {
                   </Tooltip>
                 )}
 
+                {isEnterpriseServer && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setShareModalOpen(true)}
+                        className="h-7.5 gap-1.5"
+                      >
+                        <Share2 className="h-3.5 w-3.5 text-primary" />
+                        <span className="hidden sm:inline">分享</span>
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>生成或管理文档只读外部分享链接</TooltipContent>
+                  </Tooltip>
+                )}
+
                 {/* Consolidated Export Dropdown */}
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
@@ -1528,6 +1602,23 @@ export default function App() {
                   </DropdownMenuContent>
                 </DropdownMenu>
               </>
+            )}
+
+            {isEnterpriseServer && user?.role === "admin" && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="subtle"
+                    size="sm"
+                    onClick={() => setAdminConsoleOpen(true)}
+                    className="h-7.5 gap-1.5 border border-primary/20 bg-primary/10 text-primary hover:bg-primary/15"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span className="hidden md:inline">管理后台</span>
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>打开企业管理员控制台（总览 / 用户 / VLM / 审计）</TooltipContent>
+              </Tooltip>
             )}
 
             <Button
@@ -1653,12 +1744,40 @@ export default function App() {
                   <DropdownMenuItem
                     onClick={() => {
                       refreshUserProfileQuietly();
+                      setAccountModalTab("profile");
                       setAccountModalOpen(true);
                     }}
                   >
                     <UserCog className="h-3.5 w-3.5 text-primary" />
                     <span>账户与安全设置（改名 / 改密码）</span>
                   </DropdownMenuItem>
+
+                  <DropdownMenuItem
+                    onClick={() => {
+                      setAccountModalTab("api-keys");
+                      setAccountModalOpen(true);
+                    }}
+                  >
+                    <KeyRound className="h-3.5 w-3.5 text-primary" />
+                    <span>个人 API Key 管理</span>
+                  </DropdownMenuItem>
+
+                  <DropdownMenuItem
+                    onClick={() => {
+                      setAccountModalTab("shares");
+                      setAccountModalOpen(true);
+                    }}
+                  >
+                    <Share2 className="h-3.5 w-3.5 text-primary" />
+                    <span>我的外部分享链接</span>
+                  </DropdownMenuItem>
+
+                  {user.role === "admin" && (
+                    <DropdownMenuItem onClick={() => setAdminConsoleOpen(true)}>
+                      <ShieldCheck className="h-3.5 w-3.5 text-primary" />
+                      <span>企业管理员控制台</span>
+                    </DropdownMenuItem>
+                  )}
 
                   <DropdownMenuItem onClick={() => setSettingsOpen(true)}>
                     <Settings className="h-3.5 w-3.5" />
@@ -2331,15 +2450,42 @@ export default function App() {
           dark={effectiveDark}
         />
 
-        {/* Enterprise Account & Security Modal */}
+        {/* Enterprise Account, API Keys & My Shares Modal */}
         {isEnterpriseServer && user && (
           <AccountModal
             open={accountModalOpen}
             config={config}
             user={user}
+            initialTab={accountModalTab}
             onUserUpdated={setUser}
             onLogout={handleLogout}
             onClose={() => setAccountModalOpen(false)}
+          />
+        )}
+
+        {/* Document Read-Only External Share Modal */}
+        {isEnterpriseServer && selectedTask && selectedTask.status === "completed" && (
+          <ShareModal
+            open={shareModalOpen}
+            config={config}
+            task={selectedTask}
+            onClose={() => setShareModalOpen(false)}
+          />
+        )}
+
+        {/* Enterprise Admin Console Modal */}
+        {isEnterpriseServer && user?.role === "admin" && (
+          <AdminConsoleModal
+            open={adminConsoleOpen}
+            config={config}
+            currentUser={user}
+            onCurrentUserUpdated={setUser}
+            onSettingsUpdated={() => {
+              fetchHealth(config)
+                .then((h) => setHealth(h))
+                .catch(() => {});
+            }}
+            onClose={() => setAdminConsoleOpen(false)}
           />
         )}
 
