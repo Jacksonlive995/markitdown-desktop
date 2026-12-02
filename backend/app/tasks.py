@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import queue
 import re
 import shutil
@@ -10,7 +11,6 @@ import time
 import uuid
 import zipfile
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,11 +21,17 @@ from app.converter import (
     _build_frontmatter,
     convert_file,
 )
-from app.vlm import VlmConfig
+from app.config import Settings
+from app.db import LOCAL_USER_ID, Database, now_iso
+from app.vlm import VlmConfig, validate_vlm_target
+
+logger = logging.getLogger(__name__)
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+class TaskQuotaError(Exception):
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
 
 
 def _safe_stem(filename: str, fallback: str) -> str:
@@ -52,33 +58,37 @@ def _extract_snippet(text: str, query: str, radius: int = 48) -> str | None:
 
 
 class TaskManager:
-    def __init__(self, data_dir: Path, max_workers: int = 2) -> None:
-        self.data_dir = data_dir
+    def __init__(self, data_dir: Path, max_workers: int = 2, *, db: Database | None = None,
+                 settings: Settings | None = None) -> None:
+        self.data_dir = data_dir.resolve()
         self.tasks_dir = self.data_dir / "tasks"
         self.tasks_dir.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        self._cache: dict[str, dict[str, Any]] = {}
+        self.db = db or Database(self.data_dir / "app.db")
+        self._lock = threading.RLock()
         self._futures: dict[str, Future[Any]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._subscribers_lock = threading.Lock()
-        self._subscribers: set[queue.Queue[dict[str, Any]]] = set()
+        self._subscribers: dict[queue.Queue[dict[str, Any]], str] = {}
         self._executor = ThreadPoolExecutor(max_workers=max_workers)
-        self._load_cache_and_recover()
+        self._recover_tasks(settings)
 
-    def subscribe(self) -> queue.Queue[dict[str, Any]]:
+    def close(self) -> None:
+        self._executor.shutdown(wait=True)
+
+    def subscribe(self, owner_id: str = LOCAL_USER_ID) -> queue.Queue[dict[str, Any]]:
         q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=256)
         with self._subscribers_lock:
-            self._subscribers.add(q)
+            self._subscribers[q] = owner_id
         return q
 
     def unsubscribe(self, q: queue.Queue[dict[str, Any]]) -> None:
         with self._subscribers_lock:
-            self._subscribers.discard(q)
+            self._subscribers.pop(q, None)
 
-    def _emit_event(self, event_type: str, payload: dict[str, Any]) -> None:
-        message = {"type": event_type, "task": payload, "ts": _now_iso()}
+    def _emit_event(self, event_type: str, payload: dict[str, Any], owner_id: str) -> None:
+        message = {"type": event_type, "task": payload, "ts": now_iso()}
         with self._subscribers_lock:
-            subs = list(self._subscribers)
+            subs = [q for q, owner in self._subscribers.items() if owner == owner_id]
         for q in subs:
             try:
                 q.put_nowait(message)
@@ -89,45 +99,62 @@ class TaskManager:
                 except queue.Empty:
                     pass
 
-    def _load_cache_and_recover(self) -> None:
-        """Load task metadata into memory cache and re-queue interrupted tasks."""
-        to_recover: list[tuple[str, Path, EngineChoice, ConversionOptions]] = []
-        for task_dir in self.tasks_dir.iterdir():
-            if not task_dir.is_dir():
-                continue
-            task_id = task_dir.name
-            try:
-                meta = self._read_meta_disk(task_id)
-            except (OSError, ValueError):
-                continue
-            if not meta:
-                continue
-            self._cache[task_id] = meta
+    def _import_legacy_tasks(self) -> None:
+        with self.db.connect(write=True) as conn:
+            for task_dir in self.tasks_dir.iterdir():
+                legacy = task_dir / "meta.json"
+                if not legacy.is_file() or task_dir.is_symlink():
+                    continue
+                task_id = task_dir.name
+                if conn.execute("SELECT 1 FROM tasks WHERE task_id = ?", (task_id,)).fetchone():
+                    continue
+                deleted = conn.execute(
+                    "SELECT 1 FROM audit_logs WHERE action = 'task.delete' AND resource_id = ?", (task_id,)
+                ).fetchone()
+                if deleted:
+                    continue
+                try:
+                    meta = json.loads(legacy.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(meta, dict) or not all(
+                    isinstance(meta.get(key), str) for key in ("filename", "engine_requested", "status", "created_at")
+                ):
+                    continue
+                meta.update(task_id=task_id, owner_id=LOCAL_USER_ID)
+                self.db.insert_task(conn, meta)
+                self.db.audit(conn, "task.create", 202, user_id=LOCAL_USER_ID, resource_type="task",
+                              resource_id=task_id, created_at=meta["created_at"])
 
+    def _recover_tasks(self, settings: Settings | None) -> None:
+        """Import v3 task metadata and re-queue interrupted conversions."""
+        self._import_legacy_tasks()
+        to_recover: list[tuple[str, Path, EngineChoice, ConversionOptions]] = []
+        for meta in self.db.list_tasks():
             if meta.get("status") not in ("queued", "processing"):
                 continue
-
+            task_id = meta["task_id"]
             source_path = self._find_source_path(task_id)
             if source_path is None:
                 meta["status"] = "failed"
                 meta["error"] = "Source file missing after server restart"
-                meta["finished_at"] = _now_iso()
+                meta["finished_at"] = now_iso()
                 meta["progress_stage"] = "源文件丢失"
-                self._write_meta(task_id, meta)
+                self.db.update_task(meta)
                 continue
 
             meta["status"] = "queued"
             meta["progress_pct"] = 0
             meta["progress_stage"] = "服务重启后重新排队"
-            self._write_meta(task_id, meta)
+            self.db.update_task(meta)
             engine: EngineChoice = meta.get("engine_requested", "auto")
-            opts = self._options_from_meta(meta)
+            opts = self._options_from_meta(meta, settings)
             to_recover.append((task_id, source_path, engine, opts))
 
         for task_id, source_path, engine, opts in to_recover:
             self._submit_task(task_id, source_path, engine, opts)
 
-    def _options_from_meta(self, meta: dict[str, Any]) -> ConversionOptions:
+    def _options_from_meta(self, meta: dict[str, Any], settings: Settings | None = None) -> ConversionOptions:
         raw = meta.get("options") or {}
         return ConversionOptions(
             page_range=str(raw.get("page_range") or ""),
@@ -135,11 +162,8 @@ class TaskManager:
             extract_images=bool(raw.get("extract_images", True)),
             use_vlm=bool(raw.get("use_vlm", False)),
             frontmatter=bool(raw.get("frontmatter", False)),
-            vlm=VlmConfig.from_dict_or_env(),
+            vlm=VlmConfig.from_dict_or_env(settings=settings),
         )
-
-    def _meta_path(self, task_id: str) -> Path:
-        return self.tasks_dir / task_id / "meta.json"
 
     def _result_path(self, task_id: str) -> Path:
         return self.tasks_dir / task_id / "result.md"
@@ -162,28 +186,6 @@ class TaskManager:
                 return child
         return None
 
-    def _write_meta(self, task_id: str, meta: dict[str, Any]) -> None:
-        path = self._meta_path(task_id)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(path)
-        self._cache[task_id] = dict(meta)
-
-    def _read_meta_disk(self, task_id: str) -> dict[str, Any] | None:
-        path = self._meta_path(task_id)
-        if not path.exists():
-            return None
-        return json.loads(path.read_text(encoding="utf-8"))
-
-    def _read_meta(self, task_id: str) -> dict[str, Any] | None:
-        cached = self._cache.get(task_id)
-        if cached is not None:
-            return dict(cached)
-        disk = self._read_meta_disk(task_id)
-        if disk is not None:
-            self._cache[task_id] = dict(disk)
-        return disk
-
     def _submit_task(
         self,
         task_id: str,
@@ -193,37 +195,42 @@ class TaskManager:
     ) -> None:
         cancel_event = threading.Event()
         with self._lock:
+            previous = self._futures.get(task_id)
+            if previous is not None:
+                self._cancel_events[task_id].set()
             self._cancel_events[task_id] = cancel_event
-            fut = self._executor.submit(self._run_task, task_id, source_path, engine, options, cancel_event)
+            fut = self._executor.submit(self._run_task, task_id, source_path, engine, options, cancel_event, previous)
             self._futures[task_id] = fut
 
     def create_task(
         self,
         filename: str,
-        content: bytes,
+        content: bytes | Path,
         engine: EngineChoice,
         options: ConversionOptions | None = None,
         source_url: str | None = None,
+        *,
+        owner_id: str = LOCAL_USER_ID,
+        enforce_quotas: bool = False,
+        ip: str | None = None,
     ) -> dict[str, Any]:
         opts = options or ConversionOptions()
         task_id = uuid.uuid4().hex[:12]
         task_dir = self.tasks_dir / task_id
-        task_dir.mkdir(parents=True, exist_ok=True)
-
         safe_suffix = Path(filename).suffix or ".bin"
         source_path = task_dir / f"source{safe_suffix}"
-        source_path.write_bytes(content)
 
         meta: dict[str, Any] = {
             "task_id": task_id,
+            "owner_id": owner_id,
             "filename": filename,
-            "file_size": len(content),
+            "file_size": content.stat().st_size if isinstance(content, Path) else len(content),
             "engine_requested": engine,
             "engine_used": None,
             "status": "queued",
             "progress_pct": 0,
             "progress_stage": "等待解析队列",
-            "created_at": _now_iso(),
+            "created_at": now_iso(),
             "finished_at": None,
             "duration_ms": None,
             "error": None,
@@ -236,10 +243,33 @@ class TaskManager:
             "source_url": source_url,
         }
         with self._lock:
-            self._write_meta(task_id, meta)
-
-        self._emit_event("task_created", dict(meta))
-        self._submit_task(task_id, source_path, engine, opts)
+            created_dir = False
+            try:
+                with self.db.connect(write=True) as conn:
+                    if enforce_quotas:
+                        used, count = self.db.task_usage(conn, owner_id)
+                        user = conn.execute("SELECT * FROM users WHERE id = ?", (owner_id,)).fetchone()
+                        if user is None or not user["is_active"]:
+                            raise TaskQuotaError(403, "账号已被停用，请联系管理员")
+                        if used + meta["file_size"] > user["storage_quota_mb"] * 1024**2:
+                            raise TaskQuotaError(413, "已超过个人存储配额，请清理历史文档或联系管理员扩容")
+                        if count >= user["daily_task_limit"]:
+                            raise TaskQuotaError(429, "已达到今日转换次数上限，请明天再试或联系管理员提额")
+                    task_dir.mkdir()
+                    created_dir = True
+                    if isinstance(content, Path):
+                        content.replace(source_path)
+                    else:
+                        source_path.write_bytes(content)
+                    self.db.insert_task(conn, meta)
+                    self.db.audit(conn, "task.create", 202, user_id=owner_id, ip=ip, resource_type="task",
+                                  resource_id=task_id, created_at=meta["created_at"])
+            except Exception:
+                if created_dir:
+                    self._remove_task_dir(task_id)
+                raise
+            self._emit_event("task_created", dict(meta), owner_id)
+            self._submit_task(task_id, source_path, engine, opts)
         return meta
 
     def retry_task(
@@ -247,14 +277,23 @@ class TaskManager:
         task_id: str,
         engine: EngineChoice | None = None,
         options: ConversionOptions | None = None,
+        *,
+        owner_id: str | None = None,
+        settings: Settings | None = None,
     ) -> dict[str, Any] | None:
-        source_path = self._find_source_path(task_id)
+        if options is not None and options.use_vlm:
+            if self.db.get_task(task_id, owner_id) is None:
+                return None
+            validate_vlm_target(options.vlm)
         with self._lock:
-            meta = self._read_meta(task_id)
-            if meta is None or source_path is None:
+            meta = self.db.get_task(task_id, owner_id)
+            if meta is None:
+                return None
+            source_path = self._find_source_path(task_id)
+            if source_path is None:
                 return None
             chosen_engine: EngineChoice = engine or meta.get("engine_requested", "auto")
-            opts = options or self._options_from_meta(meta)
+            opts = options or self._options_from_meta(meta, settings)
             meta["engine_requested"] = chosen_engine
             meta["engine_used"] = None
             meta["status"] = "queued"
@@ -264,15 +303,14 @@ class TaskManager:
             meta["duration_ms"] = None
             meta["error"] = None
             meta["options"] = opts.to_meta_dict()
-            self._write_meta(task_id, meta)
-
-        self._emit_event("task_updated", dict(meta))
-        self._submit_task(task_id, source_path, chosen_engine, opts)
+            self.db.update_task(meta)
+            self._emit_event("task_updated", dict(meta), meta["owner_id"])
+            self._submit_task(task_id, source_path, chosen_engine, opts)
         return meta
 
-    def cancel_task(self, task_id: str) -> dict[str, Any] | None:
+    def cancel_task(self, task_id: str, *, owner_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
-            meta = self._read_meta(task_id)
+            meta = self.db.get_task(task_id, owner_id)
             if meta is None:
                 return None
             if meta.get("status") not in ("queued", "processing"):
@@ -281,23 +319,18 @@ class TaskManager:
             ev = self._cancel_events.get(task_id)
             if ev is not None:
                 ev.set()
-            fut = self._futures.get(task_id)
-            if fut is not None:
-                fut.cancel()
-
             meta["status"] = "cancelled"
             meta["progress_stage"] = "已取消"
-            meta["finished_at"] = _now_iso()
+            meta["finished_at"] = now_iso()
             meta["error"] = "任务已被用户取消"
-            self._write_meta(task_id, meta)
+            self.db.update_task(meta)
             result = dict(meta)
-
-        self._emit_event("task_cancelled", result)
+            self._emit_event("task_cancelled", result, meta["owner_id"])
         return result
 
-    def update_markdown(self, task_id: str, markdown: str) -> dict[str, Any] | None:
+    def update_markdown(self, task_id: str, markdown: str, *, owner_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
-            meta = self._read_meta(task_id)
+            meta = self.db.get_task(task_id, owner_id)
             if meta is None or meta.get("status") != "completed":
                 return None
             self._result_path(task_id).write_text(markdown, encoding="utf-8")
@@ -305,9 +338,9 @@ class TaskManager:
             orig_md = orig_path.read_text(encoding="utf-8") if orig_path.exists() else markdown
             meta["markdown_length"] = len(markdown)
             meta["edited"] = markdown != orig_md
-            self._write_meta(task_id, meta)
+            self.db.update_task(meta)
             data = self._attach_markdown_fields(task_id, meta, markdown, orig_md)
-        self._emit_event("task_updated", dict(meta))
+            self._emit_event("task_updated", dict(meta), meta["owner_id"])
         return data
 
     def _attach_markdown_fields(
@@ -332,20 +365,42 @@ class TaskManager:
             data["engine_results"] = engine_results
         return data
 
-    def _update_progress(self, task_id: str, pct: int, stage: str) -> None:
+    def _update_progress(self, task_id: str, pct: int, stage: str, cancel_event: threading.Event) -> None:
         with self._lock:
-            meta = self._read_meta(task_id)
+            if cancel_event.is_set():
+                return
+            meta = self.db.get_task(task_id)
             if meta is None or meta.get("status") != "processing":
                 return
             if meta.get("progress_pct") == pct and meta.get("progress_stage") == stage:
                 return
             meta["progress_pct"] = pct
             meta["progress_stage"] = stage
-            self._write_meta(task_id, meta)
-            snapshot = dict(meta)
-        self._emit_event("task_progress", snapshot)
+            self.db.update_task(meta)
+            self._emit_event("task_progress", dict(meta), meta["owner_id"])
 
     def _run_task(
+        self,
+        task_id: str,
+        source_path: Path,
+        engine: EngineChoice,
+        options: ConversionOptions,
+        cancel_event: threading.Event,
+        previous: Future[Any] | None,
+    ) -> None:
+        try:
+            if previous is not None:
+                previous.result()
+            self._convert_task(task_id, source_path, engine, options, cancel_event)
+        except Exception:
+            logger.exception("Unable to persist conversion state for task %s", task_id)
+        finally:
+            with self._lock:
+                if self._cancel_events.get(task_id) is cancel_event:
+                    self._futures.pop(task_id, None)
+                    self._cancel_events.pop(task_id, None)
+
+    def _convert_task(
         self,
         task_id: str,
         source_path: Path,
@@ -355,7 +410,7 @@ class TaskManager:
     ) -> None:
         started = time.perf_counter()
         with self._lock:
-            meta = self._read_meta(task_id)
+            meta = self.db.get_task(task_id)
             if meta is None or meta.get("status") == "cancelled" or cancel_event.is_set():
                 return
             meta["status"] = "processing"
@@ -363,9 +418,8 @@ class TaskManager:
             meta["progress_stage"] = "准备解析环境"
             filename = meta.get("filename", source_path.name)
             source_url = meta.get("source_url")
-            self._write_meta(task_id, meta)
-            processing_snap = dict(meta)
-        self._emit_event("task_progress", processing_snap)
+            self.db.update_task(meta)
+            self._emit_event("task_progress", dict(meta), meta["owner_id"])
 
         try:
             markdown, used_engine, assets = convert_file(
@@ -375,27 +429,26 @@ class TaskManager:
                 assets_dir=self._assets_dir(task_id),
                 source_filename=filename,
                 source_url=source_url,
-                progress_cb=lambda pct, stage: self._update_progress(task_id, pct, stage),
+                progress_cb=lambda pct, stage: self._update_progress(task_id, pct, stage, cancel_event),
                 cancel_event=cancel_event,
             )
             if cancel_event.is_set():
                 raise TaskCancelledError("任务已被用户取消")
 
             elapsed_ms = int((time.perf_counter() - started) * 1000)
-            self._result_path(task_id).write_text(markdown, encoding="utf-8")
-            self._original_result_path(task_id).write_text(markdown, encoding="utf-8")
-            self._engine_snapshot_path(task_id, used_engine).write_text(markdown, encoding="utf-8")
-
             with self._lock:
-                meta = self._read_meta(task_id)
-                if meta is None or meta.get("status") == "cancelled":
+                meta = self.db.get_task(task_id)
+                if meta is None or cancel_event.is_set():
                     return
+                self._result_path(task_id).write_text(markdown, encoding="utf-8")
+                self._original_result_path(task_id).write_text(markdown, encoding="utf-8")
+                self._engine_snapshot_path(task_id, used_engine).write_text(markdown, encoding="utf-8")
                 snapshots = list(meta.get("engine_snapshots") or [])
                 if used_engine not in snapshots:
                     snapshots.append(used_engine)
                 meta["status"] = "completed"
                 meta["engine_used"] = used_engine
-                meta["finished_at"] = _now_iso()
+                meta["finished_at"] = now_iso()
                 meta["duration_ms"] = elapsed_ms
                 meta["markdown_length"] = len(markdown)
                 meta["edited"] = False
@@ -403,63 +456,58 @@ class TaskManager:
                 meta["progress_stage"] = "解析完成"
                 meta["assets"] = assets
                 meta["engine_snapshots"] = snapshots
-                self._write_meta(task_id, meta)
-                done_snap = dict(meta)
-            self._emit_event("task_completed", done_snap)
+                self.db.update_task(meta)
+                self._emit_event("task_completed", dict(meta), meta["owner_id"])
         except TaskCancelledError:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             with self._lock:
-                meta = self._read_meta(task_id)
-                if meta is None:
+                meta = self.db.get_task(task_id)
+                if meta is None or cancel_event.is_set():
                     return
                 meta["status"] = "cancelled"
-                meta["finished_at"] = _now_iso()
+                meta["finished_at"] = now_iso()
                 meta["duration_ms"] = elapsed_ms
                 meta["progress_stage"] = "已取消"
                 meta["error"] = "任务已被用户取消"
-                self._write_meta(task_id, meta)
-                cancel_snap = dict(meta)
-            self._emit_event("task_cancelled", cancel_snap)
+                self.db.update_task(meta)
+                self._emit_event("task_cancelled", dict(meta), meta["owner_id"])
         except Exception as exc:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             with self._lock:
-                meta = self._read_meta(task_id)
-                if meta is None or meta.get("status") == "cancelled":
+                meta = self.db.get_task(task_id)
+                if meta is None or cancel_event.is_set():
                     return
                 meta["status"] = "failed"
-                meta["finished_at"] = _now_iso()
+                meta["finished_at"] = now_iso()
                 meta["duration_ms"] = elapsed_ms
                 meta["progress_stage"] = "解析失败"
                 meta["error"] = str(exc)
-                self._write_meta(task_id, meta)
-                fail_snap = dict(meta)
-            self._emit_event("task_failed", fail_snap)
-        finally:
-            with self._lock:
-                self._futures.pop(task_id, None)
-                self._cancel_events.pop(task_id, None)
+                self.db.update_task(meta)
+                self._emit_event("task_failed", dict(meta), meta["owner_id"])
 
-    def get_task(self, task_id: str, include_markdown: bool = True) -> dict[str, Any] | None:
+    def get_task(self, task_id: str, include_markdown: bool = True, *, owner_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
-            meta = self._read_meta(task_id)
-        if meta is None:
-            return None
-        if include_markdown and meta.get("status") == "completed":
-            result_path = self._result_path(task_id)
-            orig_path = self._original_result_path(task_id)
-            md = result_path.read_text(encoding="utf-8") if result_path.exists() else ""
-            orig_md = orig_path.read_text(encoding="utf-8") if orig_path.exists() else md
-            return self._attach_markdown_fields(task_id, meta, md, orig_md)
-        return dict(meta)
+            meta = self.db.get_task(task_id, owner_id)
+            if meta is not None and include_markdown and meta.get("status") == "completed":
+                result_path = self._result_path(task_id)
+                orig_path = self._original_result_path(task_id)
+                md = result_path.read_text(encoding="utf-8") if result_path.exists() else ""
+                orig_md = orig_path.read_text(encoding="utf-8") if orig_path.exists() else md
+                return self._attach_markdown_fields(task_id, meta, md, orig_md)
+            return meta
 
     def list_tasks(self, limit: int = 100, q: str | None = None) -> list[dict[str, Any]]:
-        with self._lock:
-            all_items = [dict(m) for m in self._cache.values()]
+        tasks, _ = self.list_task_page(limit=limit, q=q)
+        return tasks
 
+    def list_task_page(
+        self, *, limit: int, q: str | None = None, status: str | None = None,
+        offset: int = 0, owner_id: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        all_items = self.db.list_tasks(owner_id=owner_id, status=status)
         query = (q or "").strip()
         if not query:
-            all_items.sort(key=lambda x: x.get("created_at", ""), reverse=True)
-            return all_items[:limit]
+            return all_items[offset:offset + limit], len(all_items)
 
         lower_q = query.lower()
         matched: list[dict[str, Any]] = []
@@ -485,20 +533,12 @@ class TaskManager:
                 )
                 matched.append(item)
 
-        matched.sort(
-            key=lambda x: (
-                0 if x.get("match_source") in ("filename", "both") else 1,
-                x.get("created_at", ""),
-            ),
-            reverse=False,
-        )
         # Keep newest first within same match priority
-        matched.sort(key=lambda x: x.get("created_at", ""), reverse=True)
         matched.sort(key=lambda x: 0 if x.get("match_source") in ("filename", "both") else 1)
-        return matched[:limit]
+        return matched[offset:offset + limit], len(matched)
 
-    def get_result_file(self, task_id: str) -> tuple[Path, str] | None:
-        meta = self._read_meta(task_id)
+    def get_result_file(self, task_id: str, *, owner_id: str | None = None) -> tuple[Path, str] | None:
+        meta = self.db.get_task(task_id, owner_id)
         if not meta or meta.get("status") != "completed":
             return None
         result_path = self._result_path(task_id)
@@ -507,8 +547,8 @@ class TaskManager:
         stem = Path(meta["filename"]).stem or task_id
         return result_path, f"{stem}.md"
 
-    def get_source_file(self, task_id: str) -> tuple[Path, str] | None:
-        meta = self._read_meta(task_id)
+    def get_source_file(self, task_id: str, *, owner_id: str | None = None) -> tuple[Path, str] | None:
+        meta = self.db.get_task(task_id, owner_id)
         if not meta:
             return None
         source_path = self._find_source_path(task_id)
@@ -516,7 +556,9 @@ class TaskManager:
             return None
         return source_path, meta["filename"]
 
-    def get_asset_file(self, task_id: str, filename: str) -> Path | None:
+    def get_asset_file(self, task_id: str, filename: str, *, owner_id: str | None = None) -> Path | None:
+        if self.db.get_task(task_id, owner_id) is None or Path(filename).name != filename:
+            return None
         assets_dir = self._assets_dir(task_id).resolve()
         if not assets_dir.exists():
             return None
@@ -525,16 +567,14 @@ class TaskManager:
             return None
         return candidate
 
-    def build_export_zip(self, task_ids: list[str] | None = None) -> bytes | None:
-        tasks = self.list_tasks(limit=500)
+    def build_export_zip(self, task_ids: list[str] | None = None, *, owner_id: str | None = None) -> bytes | None:
+        tasks = self.db.list_tasks(owner_id=owner_id, status="completed")
         selected_set = set(task_ids) if task_ids else None
 
         eligible: list[dict[str, Any]] = []
         for meta in tasks:
             tid = meta["task_id"]
             if selected_set is not None and tid not in selected_set:
-                continue
-            if meta.get("status") != "completed":
                 continue
             if not self._result_path(tid).exists():
                 continue
@@ -591,8 +631,9 @@ class TaskManager:
         subfolder: str = "MarkItDown",
         include_frontmatter: bool = True,
         markdown_override: str | None = None,
+        owner_id: str | None = None,
     ) -> dict[str, Any]:
-        meta = self._read_meta(task_id)
+        meta = self.db.get_task(task_id, owner_id)
         if not meta or meta.get("status") != "completed":
             raise FileNotFoundError("Completed task not found")
 
@@ -657,33 +698,43 @@ class TaskManager:
         task_id: str,
         filename: str | None = None,
         pinned: bool | None = None,
+        *,
+        owner_id: str | None = None,
     ) -> dict[str, Any] | None:
         with self._lock:
-            meta = self._read_meta(task_id)
+            meta = self.db.get_task(task_id, owner_id)
             if meta is None:
                 return None
             if filename is not None:
                 meta["filename"] = filename
             if pinned is not None:
                 meta["pinned"] = pinned
-            self._write_meta(task_id, meta)
+            self.db.update_task(meta)
             updated = dict(meta)
-        self._emit_event("task_updated", updated)
+            self._emit_event("task_updated", updated, meta["owner_id"])
         return updated
 
-    def delete_task(self, task_id: str) -> bool:
+    def _remove_task_dir(self, task_id: str) -> None:
         task_dir = self.tasks_dir / task_id
+        if task_dir.resolve().parent == self.tasks_dir.resolve():
+            shutil.rmtree(task_dir, ignore_errors=True)
+
+    def delete_task(self, task_id: str, *, owner_id: str | None = None, ip: str | None = None) -> bool:
         with self._lock:
+            meta = self.db.get_task(task_id, owner_id)
+            if meta is None:
+                return False
+            with self.db.connect(write=True) as conn:
+                conn.execute("DELETE FROM tasks WHERE task_id = ? AND owner_id = ?", (task_id, meta["owner_id"]))
+                self.db.audit(conn, "task.delete", 200, user_id=meta["owner_id"], ip=ip, resource_type="task",
+                              resource_id=task_id)
             ev = self._cancel_events.get(task_id)
             if ev is not None:
                 ev.set()
             fut = self._futures.get(task_id)
             if fut is not None:
-                fut.cancel()
-            existed = task_dir.exists() or (task_id in self._cache)
-            self._cache.pop(task_id, None)
-            if task_dir.exists():
-                shutil.rmtree(task_dir, ignore_errors=True)
-        if existed:
-            self._emit_event("task_deleted", {"task_id": task_id})
-        return existed
+                fut.add_done_callback(lambda _: self._remove_task_dir(task_id))
+            else:
+                self._remove_task_dir(task_id)
+            self._emit_event("task_deleted", {"task_id": task_id, "owner_id": meta["owner_id"]}, meta["owner_id"])
+        return True

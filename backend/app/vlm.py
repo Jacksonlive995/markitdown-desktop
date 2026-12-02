@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import base64
 import mimetypes
-import os
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
+from urllib.parse import urljoin
 
 import httpx
+from fastapi import HTTPException
+
+from app.config import Settings
+from app.security import MAX_REDIRECTS, REDIRECT_STATUSES, target_request, validate_target
 
 DEFAULT_VLM_PROMPT = (
     "请仔细分析这张文档插图（图表、架构图、流程图、公式截图或数据图），"
@@ -23,17 +27,22 @@ DEFAULT_VLM_PROMPT = (
 class VlmConfig:
     enabled: bool = False
     base_url: str = ""
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     model: str = ""
     prompt: str = DEFAULT_VLM_PROMPT
+    settings: Settings | None = field(default=None, repr=False)
 
     @classmethod
-    def from_dict_or_env(cls, data: dict[str, Any] | None = None) -> VlmConfig:
+    def from_dict_or_env(cls, data: dict[str, Any] | None = None, *, settings: Settings | None = None) -> VlmConfig:
+        settings = settings or Settings()
         raw = data or {}
-        base_url = (raw.get("base_url") or raw.get("vlmBaseUrl") or os.getenv("VLM_BASE_URL", "")).strip()
-        api_key = (raw.get("api_key") or raw.get("vlmApiKey") or os.getenv("VLM_API_KEY", "")).strip()
-        model = (raw.get("model") or raw.get("vlmModel") or os.getenv("VLM_MODEL", "")).strip()
-        prompt = (raw.get("prompt") or raw.get("vlmPrompt") or os.getenv("VLM_PROMPT", "")).strip() or DEFAULT_VLM_PROMPT
+        default_base_url = settings.vlm_base_url.strip().rstrip("/")
+        base_url = (raw.get("base_url") or raw.get("vlmBaseUrl") or default_base_url).strip().rstrip("/")
+        api_key = (raw.get("api_key") or raw.get("vlmApiKey") or "").strip()
+        if not api_key and (not settings.enterprise or base_url == default_base_url):
+            api_key = settings.vlm_api_key.get_secret_value().strip()
+        model = (raw.get("model") or raw.get("vlmModel") or settings.vlm_model).strip()
+        prompt = (raw.get("prompt") or raw.get("vlmPrompt") or settings.vlm_prompt).strip() or DEFAULT_VLM_PROMPT
         enabled_val = raw.get("enabled") if "enabled" in raw else raw.get("vlmEnabled")
         if enabled_val is None:
             enabled = bool(base_url and model)
@@ -41,10 +50,11 @@ class VlmConfig:
             enabled = bool(enabled_val)
         return cls(
             enabled=enabled,
-            base_url=base_url.rstrip("/"),
+            base_url=base_url,
             api_key=api_key,
             model=model,
             prompt=prompt,
+            settings=settings,
         )
 
     def is_ready(self) -> bool:
@@ -58,11 +68,45 @@ def _normalize_chat_url(base_url: str) -> str:
     return f"{clean}/chat/completions"
 
 
+def validate_vlm_target(cfg: VlmConfig) -> None:
+    settings = cfg.settings or Settings()
+    if settings.guard_remote_urls and cfg.is_ready():
+        validate_target(_normalize_chat_url(cfg.base_url), settings)
+
+
 def _build_headers(api_key: str) -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
     if api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"
     return headers
+
+
+def _post_chat(cfg: VlmConfig, payload: dict[str, Any], timeout: float) -> dict:
+    settings = cfg.settings or Settings()
+    current = _normalize_chat_url(cfg.base_url)
+    headers = _build_headers(cfg.api_key)
+    origin = None
+    for hop in range(MAX_REDIRECTS + 1):
+        url, ip = validate_target(current, settings)
+        destination = (url.scheme, url.host, url.port)
+        if origin is None:
+            origin = destination
+        if destination != origin:
+            raise HTTPException(400, detail="VLM 请求不能重定向到其他来源")
+        with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=not settings.guard_remote_urls) as client:
+            request = target_request(url, ip, headers)
+            with client.stream("POST", **request, json=payload) as response:
+                location = response.headers.get("location")
+                if response.status_code in REDIRECT_STATUSES and location:
+                    if hop == MAX_REDIRECTS:
+                        raise HTTPException(400, detail="VLM URL 重定向次数过多")
+                    current = urljoin(str(url), location)
+                    continue
+                if response.is_error or response.is_redirect:
+                    raise ValueError(f"VLM 服务返回 HTTP {response.status_code}")
+                response.read()
+                return response.json()
+    raise AssertionError("Redirection loop must terminate")
 
 
 def encode_image_data_uri(image_path: Path) -> str:
@@ -96,11 +140,7 @@ def describe_image(
         "max_tokens": 1024,
         "temperature": 0.2,
     }
-    url = _normalize_chat_url(cfg.base_url)
-    with httpx.Client(timeout=timeout) as client:
-        resp = client.post(url, headers=_build_headers(cfg.api_key), json=payload)
-        resp.raise_for_status()
-        body = resp.json()
+    body = _post_chat(cfg, payload, timeout)
     choices = body.get("choices") or []
     if not choices:
         return ""
@@ -115,17 +155,13 @@ def describe_image(
 def test_vlm_connection(cfg: VlmConfig, timeout: float = 15.0) -> dict[str, Any]:
     if not cfg.base_url or not cfg.model:
         raise ValueError("请先填写 VLM Base URL 和模型名称")
-    url = _normalize_chat_url(cfg.base_url)
     payload = {
         "model": cfg.model,
         "messages": [{"role": "user", "content": "Reply with OK."}],
         "max_tokens": 8,
         "temperature": 0,
     }
-    with httpx.Client(timeout=timeout) as client:
-        resp = client.post(url, headers=_build_headers(cfg.api_key), json=payload)
-        resp.raise_for_status()
-        body = resp.json()
+    body = _post_chat(cfg, payload, timeout)
     choices = body.get("choices") or []
     reply = ""
     if choices:
@@ -138,7 +174,6 @@ class _CompletionsAdapter:
         self._cfg = cfg
 
     def create(self, *, model: str, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
-        url = _normalize_chat_url(self._cfg.base_url)
         payload: dict[str, Any] = {
             "model": model or self._cfg.model,
             "messages": messages,
@@ -146,10 +181,7 @@ class _CompletionsAdapter:
         for key in ("max_tokens", "temperature", "top_p"):
             if key in kwargs and kwargs[key] is not None:
                 payload[key] = kwargs[key]
-        with httpx.Client(timeout=60.0) as client:
-            resp = client.post(url, headers=_build_headers(self._cfg.api_key), json=payload)
-            resp.raise_for_status()
-            body = resp.json()
+        body = _post_chat(self._cfg, payload, 60.0)
         choices = []
         for ch in body.get("choices") or []:
             msg = ch.get("message") or {}
