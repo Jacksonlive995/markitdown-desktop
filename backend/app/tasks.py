@@ -328,15 +328,31 @@ class TaskManager:
             self._emit_event("task_cancelled", result, meta["owner_id"])
         return result
 
-    def update_markdown(self, task_id: str, markdown: str, *, owner_id: str | None = None) -> dict[str, Any] | None:
+    def update_markdown(
+        self,
+        task_id: str,
+        markdown: str,
+        *,
+        owner_id: str | None = None,
+        enforce_quotas: bool = False,
+    ) -> dict[str, Any] | None:
         with self._lock:
             meta = self.db.get_task(task_id, owner_id)
             if meta is None or meta.get("status") != "completed":
                 return None
+            new_bytes = len(markdown.encode("utf-8"))
+            if enforce_quotas and owner_id is not None:
+                with self.db.connect() as conn:
+                    user_row = conn.execute("SELECT storage_quota_mb FROM users WHERE id = ?", (owner_id,)).fetchone()
+                    if user_row is not None:
+                        used_bytes, _ = Database.task_usage(conn, owner_id)
+                        delta = max(0, new_bytes - int(meta.get("markdown_length") or 0))
+                        if used_bytes + delta > int(user_row["storage_quota_mb"]) * 1024 * 1024:
+                            raise TaskQuotaError(413, "已超过个人存储配额，请清理历史文档或联系管理员扩容")
             self._result_path(task_id).write_text(markdown, encoding="utf-8")
             orig_path = self._original_result_path(task_id)
             orig_md = orig_path.read_text(encoding="utf-8") if orig_path.exists() else markdown
-            meta["markdown_length"] = len(markdown)
+            meta["markdown_length"] = new_bytes
             meta["edited"] = markdown != orig_md
             self.db.update_task(meta)
             data = self._attach_markdown_fields(task_id, meta, markdown, orig_md)

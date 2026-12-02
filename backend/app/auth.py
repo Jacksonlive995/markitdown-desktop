@@ -398,5 +398,7 @@ def change_password(payload: ChangePasswordPayload, request: Request, user: Curr
 @router.post("/stream-ticket")
 def stream_ticket(request: Request, user: CurrentUser) -> dict:
     settings = get_settings(request)
+    if settings.rate_limit_enabled:
+        request.app.state.limiter.check("stream_ticket", user["id"], max(60, settings.rate_limit_convert_per_min * 2))
     seconds = settings.stream_ticket_expire_seconds
     return {"ticket": _encode_token(settings.signing_key(), user["id"], "stream", seconds), "expires_in": seconds}

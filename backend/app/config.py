@@ -83,6 +83,9 @@ class Settings(BaseSettings):
                     os.link(staged, path)
                 except FileExistsError:
                     pass
+                except OSError:
+                    if not path.exists():
+                        os.replace(staged, path)
         key = path.read_bytes()
         if len(key) < 32:
             raise ValueError("Persisted JWT signing key must contain at least 32 bytes")

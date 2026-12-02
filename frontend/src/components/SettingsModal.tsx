@@ -400,7 +400,13 @@ export function SettingsModal({ open, config, health, onSave, onClose }: Setting
                   type="url"
                   value={draft.baseUrl}
                   onChange={(e) => {
-                    setDraft({ ...draft, baseUrl: e.target.value });
+                    const nextUrl = e.target.value;
+                    const changed = nextUrl.trim() !== draft.baseUrl.trim();
+                    setDraft({
+                      ...draft,
+                      baseUrl: nextUrl,
+                      token: changed ? "" : draft.token,
+                    });
                     setTestResult(null);
                   }}
                   placeholder="http://127.0.0.1:8000"

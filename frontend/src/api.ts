@@ -122,20 +122,31 @@ async function parseErrorDetail(res: Response, fallbackPrefix: string): Promise<
   return `${fallbackPrefix} (${res.status}): ${detail || res.statusText}`;
 }
 
-// Single-flight refresh lock per normalized server baseUrl
+// Single-flight refresh lock per normalized server baseUrl + sessionVersion
 const refreshInFlight = new Map<string, Promise<AuthTokenResponse | null>>();
 
 export async function refreshSessionSingleFlight(
   config: Pick<ServerConfig, "baseUrl">,
+  expectedVersion?: number,
 ): Promise<AuthTokenResponse | null> {
   const normalized = normalizeBaseUrl(config.baseUrl);
-  const existing = refreshInFlight.get(normalized);
+  const store = useAuthStore.getState();
+  const startVersion = expectedVersion ?? store.getSessionVersion(normalized);
+  if (store.getSessionVersion(normalized) !== startVersion) {
+    return null;
+  }
+
+  const lockKey = `${normalized}#${startVersion}`;
+  const existing = refreshInFlight.get(lockKey);
   if (existing) return existing;
 
   const session = getAuthSessionForUrl(normalized);
   const currentRefreshToken = session.refreshToken;
   if (!currentRefreshToken) {
-    if (session.accessToken || session.user) {
+    if (
+      (session.accessToken || session.user) &&
+      useAuthStore.getState().getSessionVersion(normalized) === startVersion
+    ) {
       useAuthStore.getState().clearSession(normalized);
     }
     return null;
@@ -148,11 +159,18 @@ export async function refreshSessionSingleFlight(
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refresh_token: currentRefreshToken }),
       });
+      // If user logged out or switched accounts while refresh was in flight, discard result.
+      if (useAuthStore.getState().getSessionVersion(normalized) !== startVersion) {
+        return null;
+      }
       if (!res.ok) {
         useAuthStore.getState().clearSession(normalized);
         return null;
       }
       const data = (await res.json()) as AuthTokenResponse;
+      if (useAuthStore.getState().getSessionVersion(normalized) !== startVersion) {
+        return null;
+      }
       useAuthStore.getState().setSession({
         baseUrl: normalized,
         accessToken: data.access_token,
@@ -161,14 +179,16 @@ export async function refreshSessionSingleFlight(
       });
       return data;
     } catch {
-      useAuthStore.getState().clearSession(normalized);
+      if (useAuthStore.getState().getSessionVersion(normalized) === startVersion) {
+        useAuthStore.getState().clearSession(normalized);
+      }
       return null;
     } finally {
-      refreshInFlight.delete(normalized);
+      refreshInFlight.delete(lockKey);
     }
   })();
 
-  refreshInFlight.set(normalized, task);
+  refreshInFlight.set(lockKey, task);
   return task;
 }
 
@@ -181,12 +201,19 @@ async function authorizedFetch(
 ): Promise<Response> {
   const normalized = normalizeBaseUrl(config.baseUrl);
   const url = `${normalized}${path}`;
+  const startVersion = useAuthStore.getState().getSessionVersion(normalized);
+  const startToken = getEffectiveBearerToken(config);
   const res = await fetch(url, {
     ...init,
-    headers: buildHeaders(config, extraHeaders),
+    headers: buildHeaders(config, extraHeaders, startToken),
   });
 
   if (res.status !== 401 || !retryOn401) {
+    return res;
+  }
+
+  // Never replay a stale 401 request if the session was logged out or replaced.
+  if (useAuthStore.getState().getSessionVersion(normalized) !== startVersion) {
     return res;
   }
 
@@ -195,7 +222,7 @@ async function authorizedFetch(
     return res;
   }
 
-  const refreshed = await refreshSessionSingleFlight({ baseUrl: normalized });
+  const refreshed = await refreshSessionSingleFlight({ baseUrl: normalized }, startVersion);
   if (!refreshed?.access_token) {
     return res;
   }
@@ -822,6 +849,32 @@ export function downloadLocalTxt(plainText: string, filename: string, taskId: st
   triggerBlobDownload(blob, `${stem}.txt`);
 }
 
+export function stripCredentialQueryFromUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl, window.location.origin);
+    parsed.searchParams.delete("ticket");
+    parsed.searchParams.delete("token");
+    parsed.searchParams.delete("access_token");
+    return parsed.toString();
+  } catch {
+    return rawUrl.replace(/([?&])(ticket|token|access_token)=[^&#]*/gi, "").replace(/[?&]$/, "");
+  }
+}
+
+export function stripCredentialsFromHtml(htmlBody: string): string {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(htmlBody, "text/html");
+  doc.querySelectorAll("img[src], a[href], source[src]").forEach((el) => {
+    const attr = el.hasAttribute("src") ? "src" : "href";
+    const val = el.getAttribute(attr);
+    if (!val || val.startsWith("data:")) return;
+    if (/[?&](ticket|token|access_token)=/i.test(val)) {
+      el.setAttribute(attr, stripCredentialQueryFromUrl(val));
+    }
+  });
+  return doc.body.innerHTML;
+}
+
 async function inlineHtmlImagesAsBase64(htmlBody: string): Promise<string> {
   const parser = new DOMParser();
   const doc = parser.parseFromString(htmlBody, "text/html");
@@ -832,7 +885,12 @@ async function inlineHtmlImagesAsBase64(htmlBody: string): Promise<string> {
       if (!src || src.startsWith("data:")) return;
       try {
         const resp = await fetch(src);
-        if (!resp.ok) return;
+        if (!resp.ok) {
+          if (/[?&](ticket|token|access_token)=/i.test(src)) {
+            img.setAttribute("src", stripCredentialQueryFromUrl(src));
+          }
+          return;
+        }
         const blob = await resp.blob();
         const dataUrl = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
@@ -842,7 +900,9 @@ async function inlineHtmlImagesAsBase64(htmlBody: string): Promise<string> {
         });
         img.setAttribute("src", dataUrl);
       } catch {
-        // leave original src on failure
+        if (/[?&](ticket|token|access_token)=/i.test(src)) {
+          img.setAttribute("src", stripCredentialQueryFromUrl(src));
+        }
       }
     }),
   );

@@ -22,63 +22,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 # --------------------------------------------------------------------------------------
-# Phase 1 就绪探测：后端并行开发中，若认证路由尚未合并则整体跳过（原因写入报告），
-# 一旦认证路由存在，全部用例真实执行；部分实现时不会跳过，直接暴露失败。
-# --------------------------------------------------------------------------------------
-
-REQUIRED_PHASE1_ROUTES = (
-    "/api/auth/register",
-    "/api/auth/login",
-    "/api/auth/refresh",
-    "/api/auth/stream-ticket",
-)
-
-
-def _purge_app_modules() -> None:
-    for name in [n for n in sys.modules if n == "app" or n.startswith("app.")]:
-        del sys.modules[name]
-
-
-def _probe_phase1_missing_routes() -> list[str] | None:
-    """返回缺失的认证路由列表；若后端导入失败则返回 None（表示不跳过，让用例真实报错）。"""
-    backup = dict(os.environ)
-    probe_dir = tempfile.mkdtemp(prefix="markitdown-phase1-probe-")
-    try:
-        os.environ.update(
-            {
-                "DEPLOYMENT_MODE": "enterprise",
-                "DATA_DIR": probe_dir,
-                "ALLOW_REGISTRATION": "true",
-                "ALLOW_PRIVATE_URLS": "false",
-                "RATE_LIMIT_ENABLED": "false",
-                "API_TOKEN": "",
-            }
-        )
-        _purge_app_modules()
-        main_module = importlib.import_module("app.main")
-        paths = {getattr(route, "path", "") for route in main_module.app.routes}
-        return [path for path in REQUIRED_PHASE1_ROUTES if path not in paths]
-    except Exception:  # pragma: no cover - 后端尚不可导入时不静默跳过
-        return None
-    finally:
-        os.environ.clear()
-        os.environ.update(backup)
-        _purge_app_modules()
-
-
-_MISSING_ROUTES = _probe_phase1_missing_routes()
-
-pytestmark = pytest.mark.skipif(
-    bool(_MISSING_ROUTES),
-    reason=(
-        "当前分支的后端尚未实现 Phase 1 认证路由，跳过企业多用户/安全测试：缺少 "
-        + ", ".join(_MISSING_ROUTES or [])
-    ),
-)
-
-
-# --------------------------------------------------------------------------------------
-# 应用构建与通用辅助
+# 应用构建与通用辅助（直接使用 Settings + create_app，零 sys.modules 污染）
 # --------------------------------------------------------------------------------------
 
 ENTERPRISE_ENV = {
@@ -93,23 +37,23 @@ ENTERPRISE_ENV = {
 @contextmanager
 def enterprise_client(tmp_path: Path, **overrides: str) -> Iterator[TestClient]:
     """以独立 ``DATA_DIR`` 与企业模式环境变量构建全新的应用实例。"""
+    from app.config import Settings
+    from app.main import create_app
+
     backup = dict(os.environ)
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     env = {**ENTERPRISE_ENV, "DATA_DIR": str(data_dir)}
     env.update({key: str(value) for key, value in overrides.items()})
     os.environ.update(env)
-    _purge_app_modules()
     try:
-        main_module = importlib.import_module("app.main")
-        factory = getattr(main_module, "create_app", None)
-        app = factory() if callable(factory) else importlib.reload(main_module).app
+        settings = Settings()
+        app = create_app(settings=settings)
         with TestClient(app) as client:
             yield client
     finally:
         os.environ.clear()
         os.environ.update(backup)
-        _purge_app_modules()
 
 
 def _register_payload(

@@ -63,6 +63,7 @@ import {
   printDocumentAsPdf,
   refreshSessionSingleFlight,
   retryTask,
+  stripCredentialsFromHtml,
   subscribeTaskEvents,
   updateTaskMarkdown,
   updateTaskMeta,
@@ -225,9 +226,22 @@ export default function App() {
   const dirtyRef = useRef(false);
   const autoStartAttemptedRef = useRef(false);
   const lastTicketErrorRefreshRef = useRef(0);
+  const workspaceEpochRef = useRef(0);
 
   selectedIdRef.current = selectedId;
   dirtyRef.current = dirty;
+
+  const resetWorkspaceState = useCallback(() => {
+    workspaceEpochRef.current += 1;
+    setTasks([]);
+    setSearchHits(null);
+    setSelectedId(null);
+    setSelectedTask(null);
+    setDraftMarkdown("");
+    setDirty(false);
+    setSelectedTaskIds([]);
+    setBatchMode(false);
+  }, [setBatchMode, setSelectedTaskIds]);
 
   const isEnterpriseServer =
     health?.deployment_mode === "enterprise" || health?.auth_mode === "jwt";
@@ -241,10 +255,11 @@ export default function App() {
 
   const canWebShare = typeof navigator !== "undefined" && typeof navigator.share === "function";
 
-  // Keep auth store aligned with the active server baseUrl
+  // Keep auth store aligned with the active server baseUrl and clear workspace on tenant/server switch
   useEffect(() => {
     syncServerBaseUrl(config.baseUrl);
-  }, [config.baseUrl, syncServerBaseUrl]);
+    resetWorkspaceState();
+  }, [config.baseUrl, user?.id, syncServerBaseUrl, resetWorkspaceState]);
 
   // Listen to OS dark mode changes
   useEffect(() => {
@@ -270,9 +285,12 @@ export default function App() {
     if (!isEnterpriseServer) return;
     const state = useAuthStore.getState();
     if (!state.accessToken) return;
+    const epoch = workspaceEpochRef.current;
     try {
       const me = await fetchCurrentUser(config);
-      setUser(me);
+      if (workspaceEpochRef.current === epoch) {
+        setUser(me);
+      }
     } catch {
       // ignore transient quota refresh error
     }
@@ -386,7 +404,8 @@ export default function App() {
         const res = await fetchStreamTicket(config);
         if (cancelled) return;
         setStreamTicket(res.ticket, res.expires_in, config.baseUrl);
-        const renewDelayMs = Math.max(30_000, (res.expires_in - 45) * 1000);
+        const leadSeconds = Math.min(45, Math.max(5, Math.floor(res.expires_in * 0.25)));
+        const renewDelayMs = Math.max(5_000, (res.expires_in - leadSeconds) * 1000);
         timerId = window.setTimeout(renewTicket, renewDelayMs);
       } catch {
         if (!cancelled) {
@@ -434,10 +453,12 @@ export default function App() {
   useEffect(() => {
     if (!healthOnline || !isAuthenticated) return;
     if (isEnterpriseServer && !streamTicket) return;
+    const epoch = workspaceEpochRef.current;
 
     const unsubscribe = subscribeTaskEvents(
       config,
       (evt) => {
+        if (workspaceEpochRef.current !== epoch) return;
         if (!evt.task) return;
         const incoming = evt.task;
 
@@ -462,6 +483,7 @@ export default function App() {
           if (evt.type === "task_completed") {
             getTask(config, incoming.task_id)
               .then((detail) => {
+                if (workspaceEpochRef.current !== epoch) return;
                 setSelectedTask(detail);
                 if (!dirtyRef.current) {
                   setDraftMarkdown(detail.markdown ?? "");
@@ -511,12 +533,15 @@ export default function App() {
     );
     if (!hasPending) return;
 
+    const epoch = workspaceEpochRef.current;
     const timer = window.setInterval(async () => {
       try {
         const list = await listTasks(config);
+        if (workspaceEpochRef.current !== epoch) return;
         setTasks(list);
         if (selectedId) {
           const detail = await getTask(config, selectedId);
+          if (workspaceEpochRef.current !== epoch) return;
           setSelectedTask(detail);
           if (detail.status === "completed" && !dirty) {
             setDraftMarkdown(detail.markdown ?? "");
@@ -568,15 +593,19 @@ export default function App() {
       return;
     }
     let cancelled = false;
+    const epoch = workspaceEpochRef.current;
     getTask(config, selectedId)
       .then((detail) => {
-        if (cancelled) return;
+        if (cancelled || workspaceEpochRef.current !== epoch) return;
         setSelectedTask(detail);
         setDraftMarkdown(detail.markdown ?? "");
         setDirty(false);
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && workspaceEpochRef.current === epoch) {
+          setSelectedTask(null);
+          setDraftMarkdown("");
+          setDirty(false);
           toast.error(err instanceof Error ? err.message : "加载任务详情失败");
         }
       });
@@ -1022,7 +1051,7 @@ export default function App() {
       return;
     }
     try {
-      const html = htmlEl.innerHTML;
+      const html = stripCredentialsFromHtml(htmlEl.innerHTML);
       const plain = stripMarkdownToPlainText(draftMarkdown);
       if (typeof ClipboardItem !== "undefined" && navigator.clipboard.write) {
         const item = new ClipboardItem({
@@ -1149,12 +1178,7 @@ export default function App() {
       // always clear local session even if network call fails
     }
     clearSession(config.baseUrl);
-    setTasks([]);
-    setSearchHits(null);
-    setSelectedId(null);
-    setSelectedTask(null);
-    setDraftMarkdown("");
-    setDirty(false);
+    resetWorkspaceState();
     setAccountModalOpen(false);
     toast.success("已安全退出登录");
   };
@@ -2328,6 +2352,7 @@ export default function App() {
             const urlChanged =
               normalizeBaseUrl(next.baseUrl) !== normalizeBaseUrl(config.baseUrl);
             if (urlChanged) {
+              resetWorkspaceState();
               syncServerBaseUrl(next.baseUrl);
               setAuthBootstrapping(true);
             }

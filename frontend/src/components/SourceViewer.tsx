@@ -35,16 +35,26 @@ export function SourceViewer({ config, taskId, filename, streamTicket }: SourceV
   const [imgRotate, setImgRotate] = useState(0);
 
   const lower = filename.toLowerCase();
-  const isPdf = contentType.includes("pdf") || lower.endsWith(".pdf");
+  const normalizedCt = contentType.split(";")[0].trim().toLowerCase();
+  const isDangerousActiveContent =
+    normalizedCt === "text/html" ||
+    normalizedCt === "application/xhtml+xml" ||
+    normalizedCt === "image/svg+xml" ||
+    normalizedCt === "text/xml" ||
+    normalizedCt === "application/xml";
+  const isPdf =
+    normalizedCt === "application/pdf" ||
+    (lower.endsWith(".pdf") && !isDangerousActiveContent && !normalizedCt.startsWith("text/"));
   const isImage =
-    contentType.startsWith("image/") || /\.(png|jpg|jpeg|webp|tif|tiff|bmp)$/.test(lower);
-  const isHtml = contentType.includes("html") || /\.(html|htm)$/.test(lower);
-  const isCsv = contentType.includes("csv") || lower.endsWith(".csv");
+    (normalizedCt.startsWith("image/") && normalizedCt !== "image/svg+xml") ||
+    (/\.(png|jpg|jpeg|webp|tif|tiff|bmp)$/.test(lower) && !isDangerousActiveContent);
+  const isHtml = normalizedCt.includes("html") || /\.(html|htm)$/.test(lower);
+  const isCsv = normalizedCt.includes("csv") || lower.endsWith(".csv");
   const isOfficeRich = /\.(docx|xlsx|xlsm|pptx)$/.test(lower);
   const isTextLike =
     isHtml ||
     isCsv ||
-    contentType.startsWith("text/") ||
+    normalizedCt.startsWith("text/") ||
     /\.(txt|md|json|xml|csv|html|htm)$/.test(lower);
 
   useEffect(() => {
@@ -286,10 +296,13 @@ export function SourceViewer({ config, taskId, filename, streamTicket }: SourceV
           </div>
         </div>
       ) : (officePreview?.kind === "docx" || officePreview?.kind === "pptx") && officePreview.html ? (
-        <div className="flex-1 overflow-y-auto bg-muted/25 p-5">
-          <div
-            className="mx-auto max-w-2xl rounded-2xl border border-border bg-card p-6 shadow-2xs prose prose-sm dark:prose-invert max-w-none [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-border [&_th]:bg-muted/50 [&_th]:px-2.5 [&_th]:py-1.5 [&_td]:border [&_td]:border-border [&_td]:px-2.5 [&_td]:py-1.5 [&_.pptx-slide]:mb-5 [&_.pptx-slide]:rounded-xl [&_.pptx-slide]:border [&_.pptx-slide]:border-border [&_.pptx-slide]:p-4"
-            dangerouslySetInnerHTML={{ __html: officePreview.html }}
+        <div className="flex-1 overflow-hidden bg-muted/25 p-3">
+          <iframe
+            title={`${filename} 预览`}
+            sandbox=""
+            referrerPolicy="no-referrer"
+            className="h-full w-full rounded-2xl border border-border bg-card shadow-2xs"
+            srcDoc={`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /><style>:root{color-scheme:light dark;}body{margin:0;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;font-size:14px;line-height:1.7;color:#1f2937;background:#fff;}@media(prefers-color-scheme:dark){body{color:#e5e7eb;background:#111827;}table th{background:#1f2937;}table td,table th,.pptx-slide{border-color:#374151;}}table{width:100%;border-collapse:collapse;margin:12px 0;}th,td{border:1px solid #d1d5db;padding:6px 10px;text-align:left;}th{background:#f3f4f6;}.pptx-slide{margin-bottom:20px;border:1px solid #d1d5db;border-radius:12px;padding:16px;}</style></head><body>${officePreview.html}</body></html>`}
           />
         </div>
       ) : isCsv && csvRows ? (

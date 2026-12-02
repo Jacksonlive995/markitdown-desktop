@@ -38,8 +38,10 @@
       "title": "前端多用户 UI/交互工程师",
       "providerInstanceId": "claudeAgent",
       "model": "claude-opus-5-5",
-      "fallbackModel": "claude-sonnet-5-5",
-      "status": "active",
+      "fallbackProviderInstanceId": "antigravity",
+      "fallbackModel": "gemini-4-neon",
+      "status": "rate_limited_fallback_to_antigravity",
+      "note": "2026-12-03 实测 claudeAgent 直连与 any-claude 渠道均报 Claude API rate limit，前端开发临时由 antigravity/gemini-4-neon 独立 worktree 接管，后续配额恢复可切回。",
       "ownership": [
         "frontend/src/",
         "frontend/index.html",
@@ -51,9 +53,9 @@
       "role": "qa",
       "title": "质量保障与安全验证工程师",
       "providerInstanceId": "pi",
-      "model": "magpie/agentrouter/gpt-6.2-sol",
-      "fallbackModel": "magpie/agentrouter/deepseek-v4.1-flash",
+      "model": "magpie/agentrouter/deepseek-v4.1-flash",
       "status": "active",
+      "note": "2026-12-03 实测 pi 的 magpie/agentrouter/gpt-6.2-sol 遇到 SSE JSON 传输错误，切换至 magpie/agentrouter/deepseek-v4.1-flash 稳定通过。",
       "ownership": [
         "backend/tests/",
         "scripts/"

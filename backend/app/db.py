@@ -133,7 +133,7 @@ class Database:
         start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         end = start + timedelta(days=1)
         row = conn.execute(
-            """SELECT (SELECT COALESCE(SUM(file_size), 0) FROM tasks WHERE owner_id = ?),
+            """SELECT (SELECT COALESCE(SUM(file_size + markdown_length), 0) FROM tasks WHERE owner_id = ?),
                       (SELECT COUNT(*) FROM (
                            SELECT task_id FROM tasks WHERE owner_id = ? AND created_at >= ? AND created_at < ?
                            UNION

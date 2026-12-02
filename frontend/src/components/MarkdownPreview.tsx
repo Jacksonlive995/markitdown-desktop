@@ -156,7 +156,7 @@ export function MarkdownPreview({
   streamTicket,
   onAnalyzeAsset,
 }: MarkdownPreviewProps) {
-  const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
+  const [lightbox, setLightbox] = useState<{ src: string; assetFile?: string | null; alt: string } | null>(null);
   const [analyzingAsset, setAnalyzingAsset] = useState<string | null>(null);
 
   const { meta: frontmatter, body: bodyMarkdown } = useMemo(
@@ -197,7 +197,7 @@ export function MarkdownPreview({
               src={resolvedSrc}
               alt={alt || "文档插图"}
               loading="lazy"
-              onClick={() => setLightbox({ src: resolvedSrc, alt: alt || "文档插图" })}
+              onClick={() => setLightbox({ src: resolvedSrc, assetFile, alt: alt || "文档插图" })}
               className="max-h-[520px] w-auto cursor-zoom-in object-contain bg-muted/20"
             />
             <span className="flex items-center justify-between gap-2 border-t border-border/70 bg-muted/35 px-3 py-1.5 text-[11px] text-muted-foreground">
@@ -205,7 +205,7 @@ export function MarkdownPreview({
               <span className="inline-flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setLightbox({ src: resolvedSrc, alt: alt || "文档插图" })}
+                  onClick={() => setLightbox({ src: resolvedSrc, assetFile, alt: alt || "文档插图" })}
                   className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-accent hover:text-foreground transition-colors"
                 >
                   <Maximize2 className="h-3 w-3" />
@@ -287,7 +287,11 @@ export function MarkdownPreview({
           {lightbox && (
             <div className="flex max-h-[78vh] items-center justify-center overflow-auto rounded-xl bg-muted/30 p-3">
               <img
-                src={lightbox.src}
+                src={
+                  lightbox.assetFile && config && taskId
+                    ? getAssetUrl(config, taskId, lightbox.assetFile, streamTicket)
+                    : lightbox.src
+                }
                 alt={lightbox.alt}
                 className="max-h-[72vh] w-auto rounded-lg object-contain shadow-sm"
               />

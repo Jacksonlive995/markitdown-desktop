@@ -70,6 +70,7 @@ ENV_LOOKUP_HINTS = (
     "process.env",
     "Field(",
     "field(",
+    ".get(",
     "None",
     "null",
 )

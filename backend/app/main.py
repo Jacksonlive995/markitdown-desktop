@@ -91,7 +91,7 @@ class VlmPayload(BaseModel):
 
 
 class UpdateMarkdownPayload(BaseModel):
-    markdown: str
+    markdown: str = Field(max_length=10_000_000)
 
 
 class RetryPayload(BaseModel):
@@ -111,7 +111,7 @@ class RenamePayload(BaseModel):
 
 class ConvertTextPayload(BaseModel):
     title: str = Field(default="剪贴板文稿", min_length=1, max_length=200)
-    content: str = Field(min_length=1)
+    content: str = Field(min_length=1, max_length=5_000_000)
     format: str = Field(default="html", pattern="^(html|txt|csv|json|xml|md)$")
     engine: EngineChoice = "markitdown"
     frontmatter: bool = False
@@ -157,7 +157,7 @@ class ConvertUrlPayload(BaseModel):
 
 
 class BatchDeletePayload(BaseModel):
-    task_ids: list[str] = Field(min_length=1)
+    task_ids: list[str] = Field(min_length=1, max_length=500)
 
 
 class AnalyzeAssetPayload(BaseModel):
@@ -169,7 +169,7 @@ class ExportVaultPayload(BaseModel):
     vault_path: str = Field(min_length=1, max_length=1024)
     subfolder: str = Field(default="MarkItDown", max_length=256)
     include_frontmatter: bool = True
-    markdown: str | None = None
+    markdown: str | None = Field(default=None, max_length=10_000_000)
 
 
 def get_task_manager(request: Request) -> TaskManager:
@@ -251,9 +251,12 @@ def health(request: Request, manager: Tasks) -> dict:
     }
 
 
-@router.post("/api/vlm/test", dependencies=[Depends(current_user)])
-def test_vlm_endpoint(payload: VlmPayload, request: Request) -> dict:
-    cfg = VlmConfig.from_dict_or_env(payload.model_dump(), settings=get_settings(request))
+@router.post("/api/vlm/test")
+def test_vlm_endpoint(payload: VlmPayload, request: Request, user: CurrentUser) -> dict:
+    settings = get_settings(request)
+    if settings.rate_limit_enabled:
+        request.app.state.limiter.check("vlm", user["id"], settings.rate_limit_convert_per_min)
+    cfg = VlmConfig.from_dict_or_env(payload.model_dump(), settings=settings)
     try:
         return test_vlm_connection(cfg)
     except HTTPException:
@@ -513,8 +516,19 @@ def get_task(task_id: str, user: CurrentUser, manager: Tasks) -> dict:
 
 
 @router.put("/api/tasks/{task_id}/markdown")
-def update_task_markdown(task_id: str, payload: UpdateMarkdownPayload, user: CurrentUser, manager: Tasks) -> dict:
-    updated = manager.update_markdown(task_id, payload.markdown, owner_id=user["id"])
+def update_task_markdown(
+    task_id: str,
+    payload: UpdateMarkdownPayload,
+    request: Request,
+    user: CurrentUser,
+    manager: Tasks,
+) -> dict:
+    updated = manager.update_markdown(
+        task_id,
+        payload.markdown,
+        owner_id=user["id"],
+        enforce_quotas=get_settings(request).enterprise,
+    )
     if updated is None:
         _missing_task(manager, task_id, user["id"], "Completed task not found")
     return updated
@@ -621,11 +635,14 @@ def get_task_asset(task_id: str, filename: str, user: StreamUser, manager: Tasks
 @router.post("/api/tasks/{task_id}/assets/{filename}/analyze")
 def analyze_task_asset(task_id: str, filename: str, request: Request, user: CurrentUser, manager: Tasks,
                        payload: AnalyzeAssetPayload | None = None) -> dict:
+    settings = get_settings(request)
+    if settings.rate_limit_enabled:
+        request.app.state.limiter.check("vlm", user["id"], settings.rate_limit_convert_per_min)
     asset_path = manager.get_asset_file(task_id, filename, owner_id=user["id"])
     if asset_path is None:
         _missing_task(manager, task_id, user["id"], "Asset not found")
     raw_cfg = payload.vlm_config.model_dump() if (payload and payload.vlm_config) else None
-    cfg = VlmConfig.from_dict_or_env(raw_cfg, settings=get_settings(request))
+    cfg = VlmConfig.from_dict_or_env(raw_cfg, settings=settings)
     if not cfg.base_url or not cfg.model:
         raise HTTPException(status_code=400, detail="请先在设置中配置 VLM Base URL 和模型名称")
     try:
@@ -728,6 +745,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=False,
                                allow_methods=["*"], allow_headers=["*"])
     application.add_middleware(SecurityHeadersMiddleware)
+
+    @application.middleware("http")
+    async def limit_json_body_size(request: Request, call_next):
+        ct = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if ct != "multipart/form-data":
+            max_non_upload_bytes = 12 * 1024 * 1024
+            raw_len = request.headers.get("content-length")
+            if raw_len and raw_len.isdigit() and int(raw_len) > max_non_upload_bytes:
+                return JSONResponse({"detail": "Request body too large"}, status_code=413, headers=SECURITY_HEADERS)
+        return await call_next(request)
 
     @application.exception_handler(RequestValidationError)
     async def validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:

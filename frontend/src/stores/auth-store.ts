@@ -110,6 +110,7 @@ interface AuthState {
   user: UserPublic | null;
   streamTicket: string | null;
   streamTicketExpiresAt: number | null;
+  sessionVersions: Record<string, number>;
 
   syncServerBaseUrl: (baseUrl: string) => void;
   setSession: (input: SetSessionInput) => void;
@@ -118,6 +119,7 @@ interface AuthState {
   setStreamTicket: (ticket: string, expiresInSeconds: number, baseUrl?: string) => void;
   clearStreamTicket: () => void;
   getSessionForServer: (baseUrl: string) => PersistedAuthSession;
+  getSessionVersion: (baseUrl?: string) => number;
 }
 
 const initialBaseUrl = readInitialBaseUrl();
@@ -130,6 +132,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   user: initialSession.user,
   streamTicket: initialSession.streamTicket,
   streamTicketExpiresAt: initialSession.streamTicketExpiresAt,
+  sessionVersions: {},
 
   syncServerBaseUrl: (baseUrl) => {
     const normalized = normalizeServerBaseUrl(baseUrl);
@@ -165,9 +168,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     };
 
     persistSessionForServer(targetUrl, nextSession);
+    const nextVersion = (state.sessionVersions[targetUrl] ?? 0) + 1;
+    const nextVersions = { ...state.sessionVersions, [targetUrl]: nextVersion };
 
     if (targetUrl === state.serverBaseUrl) {
-      set(nextSession);
+      set({ ...nextSession, sessionVersions: nextVersions });
+    } else {
+      set({ sessionVersions: nextVersions });
     }
   },
 
@@ -175,8 +182,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const state = get();
     const targetUrl = normalizeServerBaseUrl(baseUrl ?? state.serverBaseUrl);
     persistSessionForServer(targetUrl, { ...EMPTY_SESSION });
+    const nextVersion = (state.sessionVersions[targetUrl] ?? 0) + 1;
+    const nextVersions = { ...state.sessionVersions, [targetUrl]: nextVersion };
     if (targetUrl === state.serverBaseUrl) {
-      set({ ...EMPTY_SESSION });
+      set({ ...EMPTY_SESSION, sessionVersions: nextVersions });
+    } else {
+      set({ sessionVersions: nextVersions });
     }
   },
 
@@ -238,4 +249,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   getSessionForServer: (baseUrl) => readSessionForServer(baseUrl),
+  getSessionVersion: (baseUrl) => {
+    const state = get();
+    const key = normalizeServerBaseUrl(baseUrl ?? state.serverBaseUrl);
+    return state.sessionVersions[key] ?? 0;
+  },
 }));
