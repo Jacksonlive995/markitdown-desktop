@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import sqlite3
 from collections.abc import Iterator
@@ -8,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+from cryptography.fernet import Fernet
 
 LOCAL_USER_ID = "local-user"
 
@@ -72,6 +76,38 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_user_action_created ON audit_logs(user_id, action, created_at);
+CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    last_used_at TEXT,
+    expires_at TEXT,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS share_links (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+    owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    allow_download INTEGER NOT NULL DEFAULT 1,
+    expires_at TEXT,
+    revoked_at TEXT,
+    view_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_share_links_task ON share_links(task_id);
+CREATE INDEX IF NOT EXISTS idx_share_links_owner ON share_links(owner_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS system_settings (
+    key TEXT PRIMARY KEY,
+    value_encrypted TEXT NOT NULL,
+    updated_by TEXT,
+    updated_at TEXT NOT NULL
+);
 """
 
 TASK_DEFAULTS = {
@@ -86,6 +122,10 @@ TASK_COLUMNS = (*TASK_FIELDS, *(f"{key}_json" for key in TASK_JSON_DEFAULTS))
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _settings_cipher(signing_key: bytes) -> Fernet:
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(signing_key).digest()))
 
 
 def decode_task(row: sqlite3.Row) -> dict[str, Any]:
@@ -115,6 +155,25 @@ class Database:
                 if write:
                     conn.execute("BEGIN IMMEDIATE")
                 yield conn
+
+    @staticmethod
+    def read_settings(conn: sqlite3.Connection, signing_key: bytes, keys: tuple[str, ...]) -> dict[str, Any]:
+        placeholders = ", ".join("?" for _ in keys)
+        rows = conn.execute(f"SELECT key, value_encrypted FROM system_settings WHERE key IN ({placeholders})", keys)
+        cipher = _settings_cipher(signing_key)
+        return {row["key"]: json.loads(cipher.decrypt(row["value_encrypted"].encode("ascii"))) for row in rows}
+
+    @staticmethod
+    def write_settings(conn: sqlite3.Connection, signing_key: bytes, values: dict[str, Any], user_id: str) -> None:
+        cipher = _settings_cipher(signing_key)
+        timestamp = now_iso()
+        conn.executemany(
+            """INSERT INTO system_settings (key, value_encrypted, updated_by, updated_at) VALUES (?, ?, ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value_encrypted = excluded.value_encrypted,
+                   updated_by = excluded.updated_by, updated_at = excluded.updated_at""",
+            [(key, cipher.encrypt(json.dumps(value).encode("utf-8")).decode("ascii"), user_id, timestamp)
+             for key, value in values.items()],
+        )
 
     @staticmethod
     def audit(

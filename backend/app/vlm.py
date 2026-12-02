@@ -14,6 +14,7 @@ import httpx
 from fastapi import HTTPException
 
 from app.config import Settings
+from app.db import Database
 from app.security import MAX_REDIRECTS, REDIRECT_STATUSES, target_request, validate_target
 
 DEFAULT_VLM_PROMPT = (
@@ -21,6 +22,12 @@ DEFAULT_VLM_PROMPT = (
     "用简洁结构化的中文 Markdown 描述其核心内容与关键数据；"
     "如果是流程图或架构图，请附带一段 Mermaid 图表代码。"
 )
+MANAGED_VLM_STATUS_KEYS = ("vlm_enabled", "vlm_base_url", "vlm_model")
+MANAGED_VLM_KEYS = (*MANAGED_VLM_STATUS_KEYS, "vlm_prompt", "vlm_api_key")
+
+
+def managed_vlm_configured(values: dict[str, Any]) -> bool:
+    return all(values.get(key) for key in MANAGED_VLM_STATUS_KEYS)
 
 
 @dataclass
@@ -33,17 +40,33 @@ class VlmConfig:
     settings: Settings | None = field(default=None, repr=False)
 
     @classmethod
-    def from_dict_or_env(cls, data: dict[str, Any] | None = None, *, settings: Settings | None = None) -> VlmConfig:
+    def from_dict_or_env(
+        cls, data: dict[str, Any] | None = None, *, settings: Settings | None = None, db: Database | None = None,
+    ) -> VlmConfig:
         settings = settings or Settings()
         raw = data or {}
-        default_base_url = settings.vlm_base_url.strip().rstrip("/")
-        base_url = (raw.get("base_url") or raw.get("vlmBaseUrl") or default_base_url).strip().rstrip("/")
+        custom_base_url = raw.get("base_url") or raw.get("vlmBaseUrl") or ""
         api_key = (raw.get("api_key") or raw.get("vlmApiKey") or "").strip()
+        enabled_val = raw.get("enabled") if "enabled" in raw else raw.get("vlmEnabled")
+        if db is not None and settings.enterprise and not custom_base_url.strip() and not api_key:
+            with db.connect() as conn:
+                managed = Database.read_settings(conn, settings.signing_key(), MANAGED_VLM_KEYS)
+            if managed_vlm_configured(managed):
+                return cls(
+                    enabled=True if enabled_val is None else bool(enabled_val),
+                    base_url=managed["vlm_base_url"],
+                    api_key=managed.get("vlm_api_key", ""),
+                    model=(raw.get("model") or raw.get("vlmModel") or managed["vlm_model"]).strip(),
+                    prompt=(raw.get("prompt") or raw.get("vlmPrompt") or managed.get("vlm_prompt", "")).strip()
+                    or DEFAULT_VLM_PROMPT,
+                    settings=settings,
+                )
+        default_base_url = settings.vlm_base_url.strip().rstrip("/")
+        base_url = (custom_base_url or default_base_url).strip().rstrip("/")
         if not api_key and (not settings.enterprise or base_url == default_base_url):
             api_key = settings.vlm_api_key.get_secret_value().strip()
         model = (raw.get("model") or raw.get("vlmModel") or settings.vlm_model).strip()
         prompt = (raw.get("prompt") or raw.get("vlmPrompt") or settings.vlm_prompt).strip() or DEFAULT_VLM_PROMPT
-        enabled_val = raw.get("enabled") if "enabled" in raw else raw.get("vlmEnabled")
         if enabled_val is None:
             enabled = bool(base_url and model)
         else:

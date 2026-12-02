@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.config import Settings
@@ -20,6 +20,8 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 INVALID_SESSION = "登录状态已失效，请重新登录"
 INACTIVE_ACCOUNT = "账号已被停用，请联系管理员"
 INVALID_CREDENTIALS = "用户名或密码错误"
+INTERACTIVE_ONLY = "此操作仅允许交互式登录会话，不支持 API Key"
+API_KEY_PREFIX = "mkd_live_"
 DUMMY_PASSWORD_HASH = f"scrypt${secrets.token_hex(16)}${secrets.token_hex(32)}"
 
 
@@ -54,6 +56,8 @@ def _validate_password(password: str) -> str:
 
 
 Password = Annotated[str, Field(min_length=8, max_length=128)]
+StorageQuota = Annotated[int, Field(ge=1, le=1_048_576)]
+DailyTaskLimit = Annotated[int, Field(ge=1, le=1_000_000)]
 
 
 class RegisterPayload(BaseModel):
@@ -96,15 +100,34 @@ class ProfilePayload(BaseModel):
     display_name: str = Field(min_length=1, max_length=64)
 
 
-class ChangePasswordPayload(BaseModel):
-    current_password: str = Field(max_length=128)
+class NewPasswordPayload(BaseModel):
     new_password: Password
 
     _password_rules = field_validator("new_password")(_validate_password)
 
 
-def _make_user(conn: sqlite3.Connection, payload: RegisterPayload, password_hash: str,
-               settings: Settings, *, first: bool) -> str:
+class ChangePasswordPayload(NewPasswordPayload):
+    current_password: str = Field(max_length=128)
+
+
+class ApiKeyPayload(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    expires_in_days: int | None = Field(default=None, ge=1, le=365)
+
+
+def registration_settings(conn: sqlite3.Connection, settings: Settings) -> dict:
+    defaults = {
+        "allow_registration": settings.allow_registration,
+        "default_user_storage_quota_mb": settings.default_user_storage_quota_mb,
+        "default_user_daily_task_limit": settings.default_user_daily_task_limit,
+    }
+    if not settings.enterprise:
+        return defaults
+    return defaults | Database.read_settings(conn, settings.signing_key(), tuple(defaults))
+
+
+def _make_user(conn: sqlite3.Connection, payload: RegisterPayload, password_hash: str, *, role: str,
+               storage_quota_mb: int, daily_task_limit: int) -> str:
     user_id = f"usr_{secrets.token_hex(6)}"
     timestamp = now_iso()
     conn.execute(
@@ -112,8 +135,7 @@ def _make_user(conn: sqlite3.Connection, payload: RegisterPayload, password_hash
                               storage_quota_mb, daily_task_limit, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (user_id, payload.username, payload.email.lower(), payload.display_name or payload.username,
-         password_hash, "admin" if first else "member", settings.default_user_storage_quota_mb,
-         settings.default_user_daily_task_limit, timestamp, timestamp),
+         password_hash, role, storage_quota_mb, daily_task_limit, timestamp, timestamp),
     )
     return user_id
 
@@ -138,7 +160,10 @@ def bootstrap_admin(db: Database, settings: Settings) -> None:
     password_hash = hash_password(password)
     with db.connect(write=True) as conn:
         if not _has_real_users(conn):
-            user_id = _make_user(conn, payload, password_hash, settings, first=True)
+            defaults = registration_settings(conn, settings)
+            user_id = _make_user(conn, payload, password_hash, role="admin",
+                                 storage_quota_mb=defaults["default_user_storage_quota_mb"],
+                                 daily_task_limit=defaults["default_user_daily_task_limit"])
             Database.audit(conn, "auth.register", 201, user_id=user_id)
 
 
@@ -194,10 +219,35 @@ def _bearer(request: Request) -> str | None:
     return value.strip() or None if scheme.lower() == "bearer" else None
 
 
+def _api_key_credential(request: Request, bearer: str | None) -> str | None:
+    if bearer:
+        return bearer if bearer.startswith(API_KEY_PREFIX) else None
+    return request.headers.get("x-api-key", "").strip() or None
+
+
+def _api_key_user(request: Request, secret: str) -> sqlite3.Row:
+    with get_database(request).connect(write=True) as conn:
+        timestamp = now_iso()
+        matched = conn.execute(
+            """UPDATE api_keys SET last_used_at = ?
+               WHERE key_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+                 AND user_id IN (SELECT id FROM users WHERE is_active = 1 AND id != ?)
+               RETURNING user_id""",
+            (timestamp, _token_hash(secret), timestamp, LOCAL_USER_ID),
+        ).fetchone()
+        if matched is None:
+            raise HTTPException(401, detail="Invalid API Key", headers={"WWW-Authenticate": "Bearer"})
+        user = _load_user(conn, matched["user_id"])
+    request.state.api_key_authenticated = True
+    return user
+
+
 def _authenticate(request: Request, *, stream: bool) -> sqlite3.Row:
     settings = get_settings(request)
     bearer = _bearer(request)
     ticket = request.query_params.get("ticket") if stream else None
+    if settings.enterprise and (api_key := _api_key_credential(request, bearer)):
+        return _api_key_user(request, api_key)
     if settings.enterprise or ticket is not None and not bearer:
         token = bearer or ticket
         if not token:
@@ -248,6 +298,24 @@ CurrentUser = Annotated[sqlite3.Row, Depends(current_user)]
 StreamUser = Annotated[sqlite3.Row, Depends(stream_user)]
 
 
+def interactive_user(request: Request, user: CurrentUser) -> sqlite3.Row:
+    if getattr(request.state, "api_key_authenticated", False):
+        raise HTTPException(403, detail=INTERACTIVE_ONLY)
+    return user
+
+
+InteractiveUser = Annotated[sqlite3.Row, Depends(interactive_user)]
+
+
+def enterprise_session(request: Request) -> sqlite3.Row:
+    if not get_settings(request).enterprise:
+        raise HTTPException(401, detail="Missing Bearer token", headers={"WWW-Authenticate": "Bearer"})
+    return interactive_user(request, current_user(request))
+
+
+EnterpriseSession = Annotated[sqlite3.Row, Depends(enterprise_session)]
+
+
 def auth_rate_limit(request: Request) -> None:
     settings = get_settings(request)
     if settings.rate_limit_enabled:
@@ -284,15 +352,18 @@ def register(payload: RegisterPayload, request: Request) -> dict:
     db = get_database(request)
     settings = get_settings(request)
     with db.connect() as conn:
-        if not settings.allow_registration and _has_real_users(conn):
+        if not registration_settings(conn, settings)["allow_registration"] and _has_real_users(conn):
             raise HTTPException(403, detail="管理员已关闭公开注册")
     password_hash = hash_password(payload.password)
     with db.connect(write=True) as conn:
         first = not _has_real_users(conn)
-        if not first and not settings.allow_registration:
+        defaults = registration_settings(conn, settings)
+        if not first and not defaults["allow_registration"]:
             raise HTTPException(403, detail="管理员已关闭公开注册")
         try:
-            user_id = _make_user(conn, payload, password_hash, settings, first=first)
+            user_id = _make_user(conn, payload, password_hash, role="admin" if first else "member",
+                                 storage_quota_mb=defaults["default_user_storage_quota_mb"],
+                                 daily_task_limit=defaults["default_user_daily_task_limit"])
         except sqlite3.IntegrityError as exc:
             raise HTTPException(409, detail="用户名或邮箱已被注册") from exc
         Database.audit(conn, "auth.register", 201, user_id=user_id, ip=client_ip(request))
@@ -344,7 +415,8 @@ def refresh(payload: RefreshPayload, request: Request) -> dict:
 def logout(request: Request, payload: LogoutPayload | None = None) -> dict:
     db = get_database(request)
     user_id = None
-    if _bearer(request):
+    bearer = _bearer(request)
+    if bearer and not (get_settings(request).enterprise and _api_key_credential(request, bearer)):
         try:
             user_id = current_user(request)["id"]
         except HTTPException:
@@ -369,7 +441,7 @@ def get_me(request: Request, user: CurrentUser) -> dict:
 
 
 @router.patch("/me")
-def update_me(payload: ProfilePayload, request: Request, user: CurrentUser) -> dict:
+def update_me(payload: ProfilePayload, request: Request, user: InteractiveUser) -> dict:
     with get_database(request).connect(write=True) as conn:
         conn.execute("UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?",
                      (payload.display_name, now_iso(), user["id"]))
@@ -377,7 +449,7 @@ def update_me(payload: ProfilePayload, request: Request, user: CurrentUser) -> d
 
 
 @router.post("/change-password")
-def change_password(payload: ChangePasswordPayload, request: Request, user: CurrentUser) -> dict:
+def change_password(payload: ChangePasswordPayload, request: Request, user: InteractiveUser) -> dict:
     if not verify_password(payload.current_password, user["password_hash"]):
         raise HTTPException(400, detail="当前密码不正确")
     password_hash = hash_password(payload.new_password)
@@ -402,3 +474,58 @@ def stream_ticket(request: Request, user: CurrentUser) -> dict:
         request.app.state.limiter.check("stream_ticket", user["id"], max(60, settings.rate_limit_convert_per_min * 2))
     seconds = settings.stream_ticket_expire_seconds
     return {"ticket": _encode_token(settings.signing_key(), user["id"], "stream", seconds), "expires_in": seconds}
+
+
+def _public_api_key(row: sqlite3.Row, timestamp: str) -> dict:
+    public = {key: row[key] for key in (
+        "id", "name", "key_prefix", "last_used_at", "expires_at", "revoked_at", "created_at",
+    )}
+    public["is_active"] = row["revoked_at"] is None and (row["expires_at"] is None or row["expires_at"] > timestamp)
+    return public
+
+
+@router.get("/api-keys")
+def list_api_keys(request: Request, user: EnterpriseSession) -> dict:
+    timestamp = now_iso()
+    with get_database(request).connect() as conn:
+        rows = conn.execute("SELECT * FROM api_keys WHERE user_id = ? ORDER BY created_at DESC, id DESC", (user["id"],))
+        return {"api_keys": [_public_api_key(row, timestamp) for row in rows]}
+
+
+@router.post("/api-keys", status_code=201)
+def create_api_key(payload: ApiKeyPayload, request: Request, response: Response, user: EnterpriseSession) -> dict:
+    user_id = user["id"]
+    secret = API_KEY_PREFIX + secrets.token_hex(20)
+    key_id = f"key_{secrets.token_hex(6)}"
+    with get_database(request).connect(write=True) as conn:
+        latest = _load_user(conn, user_id)
+        if latest is None or not latest["is_active"]:
+            raise HTTPException(403, detail=INACTIVE_ACCOUNT)
+        count = conn.execute("SELECT COUNT(*) FROM api_keys WHERE user_id = ? AND revoked_at IS NULL", (user_id,)).fetchone()[0]
+        if count >= 20:
+            raise HTTPException(400, detail="每个用户最多保留 20 个未吊销的 API Key")
+        now = datetime.now(timezone.utc)
+        timestamp = now.isoformat()
+        expires = None if payload.expires_in_days is None else (now + timedelta(days=payload.expires_in_days)).isoformat()
+        row = conn.execute(
+            """INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, expires_at, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *""",
+            (key_id, user_id, payload.name, secret[:16], _token_hash(secret), expires, timestamp),
+        ).fetchone()
+        Database.audit(conn, "api_key.create", 201, user_id=user_id, ip=client_ip(request),
+                       resource_type="api_key", resource_id=key_id)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"api_key": _public_api_key(row, timestamp), "secret": secret}
+
+
+@router.delete("/api-keys/{key_id}")
+def revoke_api_key(key_id: str, request: Request, user: EnterpriseSession) -> dict:
+    with get_database(request).connect(write=True) as conn:
+        row = conn.execute("SELECT revoked_at FROM api_keys WHERE id = ? AND user_id = ?", (key_id, user["id"])).fetchone()
+        if row is None:
+            raise HTTPException(404, detail="API Key not found")
+        if row["revoked_at"] is None:
+            conn.execute("UPDATE api_keys SET revoked_at = ? WHERE id = ?", (now_iso(), key_id))
+            Database.audit(conn, "api_key.revoke", 200, user_id=user["id"], ip=client_ip(request),
+                           resource_type="api_key", resource_id=key_id)
+    return {"revoked": key_id}

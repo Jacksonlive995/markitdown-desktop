@@ -31,6 +31,13 @@ def client_ip(request: Request) -> str | None:
     return request.client.host if request.client else None
 
 
+def inline_headers(mime_type: str | None) -> dict[str, str]:
+    headers = {"Cache-Control": "private, no-store"}
+    if mime_type in {"text/html", "application/xhtml+xml", "application/xml", "text/xml", "image/svg+xml"}:
+        headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
+    return headers
+
+
 def validate_target(raw_url: str | httpx.URL, settings: Settings) -> tuple[httpx.URL, str | None]:
     try:
         authority = urlsplit(str(raw_url)).netloc
@@ -114,7 +121,9 @@ class CredentialQueryFilter(logging.Filter):
         # Uvicorn access records contain client, method, target, version and status.
         if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
             path, separator, query = args[2].partition("?")
-            if separator and any(name in {"ticket", "token"} for name, _ in parse_qsl(query, keep_blank_values=True)):
+            if path.startswith("/api/shares/"):
+                record.args = (*args[:2], "/api/shares/[redacted]", *args[3:])
+            elif separator and any(name in {"ticket", "token"} for name, _ in parse_qsl(query, keep_blank_values=True)):
                 record.args = (*args[:2], path, *args[3:])
         return True
 

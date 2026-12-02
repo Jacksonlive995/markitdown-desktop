@@ -23,18 +23,22 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from app.auth import CurrentUser, StreamUser, bootstrap_admin, current_user, get_settings
+from app.admin import router as admin_router
+from app.auth import CurrentUser, StreamUser, bootstrap_admin, current_user, get_settings, registration_settings
 from app.auth import router as auth_router
 from app.config import Settings
 from app.converter import ConversionOptions, EngineChoice, OcrModeChoice, check_engines
 from app.db import LOCAL_USER_ID, Database
 from app.security import (
     MAX_REDIRECTS, REDIRECT_STATUSES, SECURITY_HEADERS, SecurityHeadersMiddleware,
-    SlidingWindowLimiter, client_ip, credential_query_filter, target_request, validate_target,
+    SlidingWindowLimiter, client_ip, credential_query_filter, inline_headers, target_request, validate_target,
 )
+from app.shares import router as shares_router
 from app.source_preview import build_source_preview
-from app.tasks import TaskManager, TaskQuotaError
-from app.vlm import VlmConfig, describe_image, test_vlm_connection, validate_vlm_target
+from app.tasks import TaskManager, TaskQuotaError, Tasks
+from app.vlm import (
+    MANAGED_VLM_STATUS_KEYS, VlmConfig, describe_image, managed_vlm_configured, test_vlm_connection, validate_vlm_target,
+)
 
 APP_VERSION = "4.0.0"
 router = APIRouter()
@@ -172,13 +176,6 @@ class ExportVaultPayload(BaseModel):
     markdown: str | None = Field(default=None, max_length=10_000_000)
 
 
-def get_task_manager(request: Request) -> TaskManager:
-    return request.app.state.get_runtime(get_settings(request))
-
-
-Tasks = Annotated[TaskManager, Depends(get_task_manager)]
-
-
 def conversion_user(request: Request, user: CurrentUser):
     settings = get_settings(request)
     if settings.rate_limit_enabled:
@@ -209,16 +206,12 @@ def _parse_bool_form(val: str | bool | None, default: bool) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _parse_vlm_json(raw: str | None, settings: Settings) -> VlmConfig:
-    if not raw or not raw.strip():
-        return VlmConfig.from_dict_or_env(settings=settings)
+def _parse_vlm_json(raw: str | None, settings: Settings, db: Database) -> VlmConfig:
     try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            return VlmConfig.from_dict_or_env(parsed, settings=settings)
+        parsed = json.loads(raw) if raw else None
     except ValueError:
-        pass
-    return VlmConfig.from_dict_or_env(settings=settings)
+        parsed = None
+    return VlmConfig.from_dict_or_env(parsed if isinstance(parsed, dict) else None, settings=settings, db=db)
 
 
 @router.get("/api/health")
@@ -228,11 +221,17 @@ def health(request: Request, manager: Tasks) -> dict:
     local_token = bool(settings.api_token.get_secret_value().strip())
     features = ["assets", "vlm", "url", "sse", "office_preview", "cancel", "auth", "multi_tenant", "rate_limit", "ssrf_guard"]
     bootstrap_needed = False
+    allow_registration = settings.allow_registration
+    vlm_configured = env_vlm.is_ready()
     if settings.enterprise:
+        features.extend(("api_keys", "shares", "admin"))
         with manager.db.connect() as conn:
             bootstrap_needed = conn.execute(
                 "SELECT 1 FROM users WHERE is_active = 1 AND id != ? LIMIT 1", (LOCAL_USER_ID,)
             ).fetchone() is None
+            allow_registration = registration_settings(conn, settings)["allow_registration"]
+            managed = Database.read_settings(conn, settings.signing_key(), MANAGED_VLM_STATUS_KEYS)
+            vlm_configured = vlm_configured or managed_vlm_configured(managed)
     else:
         features.append("vault_export")
     return {
@@ -241,22 +240,22 @@ def health(request: Request, manager: Tasks) -> dict:
         "deployment_mode": settings.deployment_mode,
         "auth_mode": "jwt" if settings.enterprise else ("token" if local_token else "none"),
         "auth_required": settings.enterprise or local_token,
-        "allow_registration": settings.allow_registration,
+        "allow_registration": allow_registration,
         "bootstrap_admin_needed": bootstrap_needed,
         "engines": check_engines(),
         "max_upload_mb": settings.max_upload_mb,
         "allowed_extensions": sorted(ALLOWED_EXTENSIONS),
-        "vlm_configured": env_vlm.is_ready(),
+        "vlm_configured": vlm_configured,
         "features": features,
     }
 
 
 @router.post("/api/vlm/test")
-def test_vlm_endpoint(payload: VlmPayload, request: Request, user: CurrentUser) -> dict:
+def test_vlm_endpoint(payload: VlmPayload, request: Request, user: CurrentUser, manager: Tasks) -> dict:
     settings = get_settings(request)
     if settings.rate_limit_enabled:
         request.app.state.limiter.check("vlm", user["id"], settings.rate_limit_convert_per_min)
-    cfg = VlmConfig.from_dict_or_env(payload.model_dump(), settings=settings)
+    cfg = VlmConfig.from_dict_or_env(payload.model_dump(exclude_unset=True), settings=settings, db=manager.db)
     try:
         return test_vlm_connection(cfg)
     except HTTPException:
@@ -304,7 +303,7 @@ async def create_conversion(request: Request, user: ConversionUser, manager: Tas
             page_range=fields.page_range.strip(), ocr_mode=fields.ocr_mode,
             extract_images=_parse_bool_form(fields.extract_images, True),
             use_vlm=_parse_bool_form(fields.use_vlm, False), frontmatter=_parse_bool_form(fields.frontmatter, False),
-            vlm=_parse_vlm_json(fields.vlm_config, settings),
+            vlm=_parse_vlm_json(fields.vlm_config, settings, manager.db),
         )
         if opts.use_vlm:
             await run_in_threadpool(validate_vlm_target, opts.vlm)
@@ -419,7 +418,8 @@ async def _download_url(raw_url: str, staged: Path, settings: Settings) -> tuple
 @router.post("/api/convert-url", status_code=202)
 async def create_url_conversion(payload: ConvertUrlPayload, request: Request, user: ConversionUser, manager: Tasks) -> dict:
     settings = get_settings(request)
-    cfg = VlmConfig.from_dict_or_env(payload.vlm_config.model_dump() if payload.vlm_config else None, settings=settings)
+    raw_vlm = payload.vlm_config.model_dump(exclude_unset=True) if payload.vlm_config else None
+    cfg = VlmConfig.from_dict_or_env(raw_vlm, settings=settings, db=manager.db)
     opts = ConversionOptions(
         page_range=payload.page_range.strip(),
         ocr_mode=payload.ocr_mode,
@@ -551,7 +551,8 @@ def retry_task(task_id: str, request: Request, user: CurrentUser, manager: Tasks
         )
     ):
         vlm_cfg = VlmConfig.from_dict_or_env(
-            payload.vlm_config.model_dump() if payload.vlm_config else None, settings=settings,
+            payload.vlm_config.model_dump(exclude_unset=True) if payload.vlm_config else None,
+            settings=settings, db=manager.db,
         )
         opts = ConversionOptions(
             page_range=(payload.page_range or "").strip(),
@@ -584,13 +585,6 @@ def download_task(task_id: str, user: CurrentUser, manager: Tasks) -> FileRespon
     return FileResponse(path=path, media_type="text/markdown; charset=utf-8", filename=download_name)
 
 
-def _inline_headers(mime_type: str | None) -> dict[str, str]:
-    headers = {"Cache-Control": "private, no-store"}
-    if mime_type in {"text/html", "application/xhtml+xml", "application/xml", "text/xml", "image/svg+xml"}:
-        headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
-    return headers
-
-
 @router.get("/api/tasks/{task_id}/source")
 def get_task_source(task_id: str, user: StreamUser, manager: Tasks) -> FileResponse:
     found = manager.get_source_file(task_id, owner_id=user["id"])
@@ -602,7 +596,7 @@ def get_task_source(task_id: str, user: StreamUser, manager: Tasks) -> FileRespo
         path=path,
         media_type=mime_type or "application/octet-stream",
         content_disposition_type="inline",
-        headers=_inline_headers(mime_type),
+        headers=inline_headers(mime_type),
     )
 
 
@@ -628,7 +622,7 @@ def get_task_asset(task_id: str, filename: str, user: StreamUser, manager: Tasks
         path=asset_path,
         media_type=mime_type or "application/octet-stream",
         content_disposition_type="inline",
-        headers=_inline_headers(mime_type),
+        headers=inline_headers(mime_type),
     )
 
 
@@ -641,8 +635,8 @@ def analyze_task_asset(task_id: str, filename: str, request: Request, user: Curr
     asset_path = manager.get_asset_file(task_id, filename, owner_id=user["id"])
     if asset_path is None:
         _missing_task(manager, task_id, user["id"], "Asset not found")
-    raw_cfg = payload.vlm_config.model_dump() if (payload and payload.vlm_config) else None
-    cfg = VlmConfig.from_dict_or_env(raw_cfg, settings=settings)
+    raw_cfg = payload.vlm_config.model_dump(exclude_unset=True) if (payload and payload.vlm_config) else None
+    cfg = VlmConfig.from_dict_or_env(raw_cfg, settings=settings, db=manager.db)
     if not cfg.base_url or not cfg.model:
         raise HTTPException(status_code=400, detail="请先在设置中配置 VLM Base URL 和模型名称")
     try:
@@ -770,6 +764,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response("Internal Server Error", status_code=500, headers=SECURITY_HEADERS, media_type="text/plain")
 
     application.include_router(auth_router)
+    application.include_router(admin_router)
+    application.include_router(shares_router)
     application.include_router(router)
     return application
 
