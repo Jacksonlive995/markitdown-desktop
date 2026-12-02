@@ -50,7 +50,7 @@ fn ensure_local_backend() -> Result<String, String> {
     }
 
     let mut cmd = Command::new(&uvicorn_path);
-    cmd.args(["app.main:app", "--host", "127.0.0.1", "--port", "8000"])
+    cmd.args(["app.main:app", "--host", "127.0.0.1", "--port", "8000", "--no-proxy-headers"])
         .env("DEPLOYMENT_MODE", "local")
         .current_dir(&backend_dir)
         .stdin(Stdio::null())
