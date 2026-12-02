@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 from collections import deque
+from functools import lru_cache
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
@@ -15,7 +16,7 @@ from fastapi import HTTPException, Request
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.config import Settings
+from app.config import Settings, get_settings
 
 RESTRICTED_NETWORK = "禁止访问内网或受限网络地址"
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
@@ -27,8 +28,42 @@ SECURITY_HEADERS = {
 }
 
 
+@lru_cache(maxsize=32)
+def _proxy_networks(proxies: str) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    networks = []
+    for entry in proxies.split(","):
+        try:
+            networks.append(ipaddress.ip_network(entry.strip(), strict=False))
+        except ValueError:
+            continue
+    return tuple(networks)
+
+
 def client_ip(request: Request) -> str | None:
-    return request.client.host if request.client else None
+    if request.client is None:
+        return None
+    peer = request.client.host
+    networks = _proxy_networks(get_settings(request).trusted_proxies)
+    if not networks:
+        return peer
+    try:
+        peer_address = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if not any(peer_address in network for network in networks):
+        return peer
+
+    forwarded = ",".join(request.headers.getlist("x-forwarded-for"))
+    client = peer
+    for hop in reversed(forwarded.split(",")):
+        try:
+            address = ipaddress.ip_address(hop.strip())
+        except ValueError:
+            continue
+        client = str(address)
+        if not any(address in network for network in networks):
+            break
+    return client
 
 
 def inline_headers(mime_type: str | None) -> dict[str, str]:
@@ -123,6 +158,8 @@ class CredentialQueryFilter(logging.Filter):
             path, separator, query = args[2].partition("?")
             if path.startswith("/api/shares/"):
                 record.args = (*args[:2], "/api/shares/[redacted]", *args[3:])
+            elif path.startswith("/s/"):
+                record.args = (*args[:2], "/s/[redacted]", *args[3:])
             elif separator and any(name in {"ticket", "token"} for name, _ in parse_qsl(query, keep_blank_values=True)):
                 record.args = (*args[:2], path, *args[3:])
         return True
